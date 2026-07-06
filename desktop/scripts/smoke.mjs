@@ -454,8 +454,12 @@ async function verifyNativeApplicationMenu(electronApp, page, companyId, issuePr
   await modal.getByRole("heading", { name: "General" }).waitFor({ state: "visible", timeout: 15_000 });
   console.log("[desktop-smoke] native Settings menu item opened settings");
 
-  await page.keyboard.press("Escape");
-  await page.waitForURL(new RegExp(`/${issuePrefix}/dashboard$`), { timeout: 15_000 });
+  // Press Escape on the modal shell so the close handler receives the event
+  // regardless of where focus landed after the previous navigation. Closing
+  // returns to the stored background path when one exists, otherwise the
+  // organization home, which routes to messenger.
+  await modal.press("Escape");
+  await page.waitForURL(new RegExp(`/${issuePrefix}/(?:dashboard|messenger(?:/chat)?)$`), { timeout: 15_000 });
   await modal.waitFor({ state: "detached", timeout: 15_000 });
   return page;
 }
@@ -553,9 +557,11 @@ async function verifySettingsOverlayFlow(page, companyId, issuePrefix) {
 
   const modalBox = await modal.boundingBox();
   assert.ok(modalBox, "settings modal should still have a bounding box before closing");
-  await page.keyboard.press("Escape");
+  // Press Escape on the modal shell so the close handler receives the event
+  // regardless of where focus landed after the previous navigation.
+  await modal.press("Escape");
   console.log("[desktop-smoke] pressed Escape to close settings");
-  await page.waitForURL(new RegExp(`/${issuePrefix}/dashboard$`), { timeout: 15_000 });
+  await page.waitForURL(new RegExp(`/${issuePrefix}/(?:dashboard|messenger(?:/chat)?)$`), { timeout: 15_000 });
   await modal.waitFor({ state: "detached", timeout: 15_000 });
   console.log("[desktop-smoke] settings modal closed");
 }
