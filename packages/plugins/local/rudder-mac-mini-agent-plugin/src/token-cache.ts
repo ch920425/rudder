@@ -1,6 +1,5 @@
 export type GatewayTokenConfig = {
   gatewayTokenSecretRef?: string;
-  gatewayToken?: string;
 };
 
 type CachedToken = {
@@ -12,10 +11,7 @@ let cachedToken: CachedToken | null = null;
 
 function tokenCacheKey(config: GatewayTokenConfig): string {
   const secretRef = config.gatewayTokenSecretRef?.trim();
-  if (secretRef) return `secret:${secretRef}`;
-  const inlineToken = config.gatewayToken?.trim();
-  if (inlineToken) return `inline:${inlineToken}`;
-  return "";
+  return secretRef ? `secret:${secretRef}` : "";
 }
 
 export function clearGatewayTokenCache(): void {
@@ -30,10 +26,8 @@ export async function resolveGatewayToken(
   if (!cacheKey) return "";
   if (cachedToken?.cacheKey === cacheKey) return cachedToken.token;
 
-  const secretRef = config.gatewayTokenSecretRef?.trim();
-  const token = secretRef
-    ? await resolveSecret(secretRef)
-    : config.gatewayToken?.trim() || "";
+  const secretRef = config.gatewayTokenSecretRef!.trim();
+  const token = await resolveSecret(secretRef);
 
   if (token) {
     cachedToken = { cacheKey, token };

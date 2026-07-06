@@ -1,8 +1,8 @@
+import { createTestHarness } from "@rudderhq/plugin-sdk/testing";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
 import { test } from "node:test";
-import { createTestHarness } from "@rudderhq/plugin-sdk/testing";
 import manifest from "../dist/manifest.js";
 import plugin from "../dist/worker.js";
 
@@ -116,5 +116,58 @@ test("hermes project worker forwards Discord relay metadata to the gateway", asy
       relayMode: "progress_and_final",
       createThread: true,
     });
+  });
+});
+
+test("start-job action without an org skips the activity write instead of fabricating one", async () => {
+  await withFakeGateway(() => ({
+    body: {
+      job: { id: "job-no-org-1", status: "running" },
+      events_url: "/v1/jobs/job-no-org-1/events",
+    },
+  }), async ({ gatewayUrl }) => {
+    const harness = createTestHarness({
+      manifest,
+      config: {
+        gatewayUrl,
+        gatewayTokenSecretRef: "gateway-token",
+      },
+    });
+    await plugin.definition.setup(harness.ctx);
+
+    const result = await harness.performAction("start-job", {
+      template: "codex_agent",
+      wait: false,
+    });
+
+    assert.equal(result.data.jobId, "job-no-org-1");
+    assert.equal(harness.activity.length, 0);
+  });
+});
+
+test("start-job action still writes org-scoped activity when an org is provided", async () => {
+  await withFakeGateway(() => ({
+    body: {
+      job: { id: "job-org-1", status: "running" },
+      events_url: "/v1/jobs/job-org-1/events",
+    },
+  }), async ({ gatewayUrl }) => {
+    const harness = createTestHarness({
+      manifest,
+      config: {
+        gatewayUrl,
+        gatewayTokenSecretRef: "gateway-token",
+      },
+    });
+    await plugin.definition.setup(harness.ctx);
+
+    await harness.performAction("start-job", {
+      orgId: "org-1",
+      template: "codex_agent",
+      wait: false,
+    });
+
+    assert.equal(harness.activity.length, 1);
+    assert.equal(harness.activity[0].orgId, "org-1");
   });
 });

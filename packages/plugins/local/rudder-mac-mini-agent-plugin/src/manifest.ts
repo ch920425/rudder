@@ -177,12 +177,8 @@ const manifest: PaperclipPluginManifestV1 = {
         minimum: 1,
         maximum: 500,
       },
-      gatewayToken: {
-        type: "string",
-        title: "Development token fallback",
-        description: "Use only for local development if secret refs are unavailable.",
-      },
     },
+    additionalProperties: false,
   },
   tools: [
     {

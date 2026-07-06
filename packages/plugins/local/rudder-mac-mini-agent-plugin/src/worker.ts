@@ -3,6 +3,7 @@ import {
   runWorker,
   type PaperclipPlugin,
   type PluginContext,
+  type PluginToolDeclaration,
   type ToolResult,
 } from "@rudderhq/plugin-sdk";
 import {
@@ -24,15 +25,29 @@ import {
   TOOL_NAMES
 } from "./constants.js";
 import { normalizeDiscordThreadRelay } from "./discord-relay.js";
+import manifest from "./manifest.js";
 import { resolveGatewayToken } from "./token-cache.js";
 
 const INLINE_GATEWAY_BODY_LIMIT_BYTES = 1_000_000;
 const INLINE_GATEWAY_SAFE_BODY_BYTES = 900_000;
 
+let currentContext: PluginContext | null = null;
+
+function toolDeclaration(
+  name: string,
+): Pick<PluginToolDeclaration, "displayName" | "description" | "parametersSchema"> {
+  const declaration = manifest.tools?.find((candidate) => candidate.name === name);
+  if (!declaration) throw new Error(`Manifest is missing tool declaration for ${name}`);
+  return {
+    displayName: declaration.displayName,
+    description: declaration.description,
+    parametersSchema: declaration.parametersSchema,
+  };
+}
+
 type PluginConfig = {
   gatewayUrl?: string;
   gatewayTokenSecretRef?: string;
-  gatewayToken?: string;
   defaultFollowSeconds?: number;
   maxInlineEvents?: number;
 };
@@ -72,7 +87,6 @@ async function getConfig(ctx: PluginContext): Promise<Required<Pick<PluginConfig
   return {
     gatewayUrl: raw.gatewayUrl || DEFAULT_GATEWAY_URL,
     gatewayTokenSecretRef: raw.gatewayTokenSecretRef || "",
-    gatewayToken: raw.gatewayToken || "",
     defaultFollowSeconds: Number(raw.defaultFollowSeconds ?? 120),
     maxInlineEvents: Number(raw.maxInlineEvents ?? 60),
   };
@@ -337,18 +351,22 @@ async function startGatewayJob(
     template: params.template || "custom_argv",
     mutating: String(Boolean(params.mutating)),
   });
-  await ctx.activity.log({
-    orgId: runCtx.orgId,
-    message: `Started Mac mini job ${createdJobId}`,
-    metadata: {
-      requestId: requestId ?? null,
-      template: params.template ?? null,
-      workspace: params.workspace ?? created.job.workspace ?? null,
-      mutating: created.job.mutating ?? null,
-      uploadedPrompt: Boolean(prepared.upload),
-      discordThread: discordThreadActivityMetadata(params.params),
-    },
-  });
+  // Activity entries must be org-scoped; skip the write when no org is in context
+  // rather than attributing the job to a fabricated org.
+  if (runCtx.orgId) {
+    await ctx.activity.log({
+      orgId: runCtx.orgId,
+      message: `Started Mac mini job ${createdJobId}`,
+      metadata: {
+        requestId: requestId ?? null,
+        template: params.template ?? null,
+        workspace: params.workspace ?? created.job.workspace ?? null,
+        mutating: created.job.mutating ?? null,
+        uploadedPrompt: Boolean(prepared.upload),
+        discordThread: discordThreadActivityMetadata(params.params),
+      },
+    });
+  }
 
   const wait = params.wait !== false;
   if (!wait) {
@@ -389,11 +407,7 @@ async function startGatewayJob(
 async function registerTools(ctx: PluginContext): Promise<void> {
   ctx.tools.register(
     TOOL_NAMES.health,
-    {
-      displayName: "Mac Mini Health",
-      description: "Checks gateway health and available templates.",
-      parametersSchema: { type: "object", properties: {}, additionalProperties: false },
-    },
+    toolDeclaration(TOOL_NAMES.health),
     async (): Promise<ToolResult> => {
       const options = await gatewayOptions(ctx);
       const health = await gatewayRequest(options, "/health");
@@ -407,11 +421,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.startJob,
-    {
-      displayName: "Start Mac Mini Job",
-      description: "Starts a policy-gated local gateway job.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.startJob),
     async (params, runCtx): Promise<ToolResult> => {
       return await startGatewayJob(ctx, runCtx, params as StartJobParams);
     },
@@ -419,11 +429,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.uploadArtifact,
-    {
-      displayName: "Upload Mac Mini Artifact",
-      description: "Uploads large text/base64 content to the Mac mini gateway artifact store for follow-up jobs.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.uploadArtifact),
     async (params): Promise<ToolResult> => {
       const options = await gatewayOptions(ctx);
       const result = await uploadGatewayArtifact(options, params as UploadArtifactParams);
@@ -436,11 +442,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.jobStatus,
-    {
-      displayName: "Mac Mini Job Status",
-      description: "Reads gateway job status and events.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.jobStatus),
     async (params): Promise<ToolResult> => {
       const payload = params as { jobId?: string; afterSeq?: number };
       if (!payload.jobId) return { error: "jobId is required" };
@@ -463,11 +465,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.cancelJob,
-    {
-      displayName: "Cancel Mac Mini Job",
-      description: "Cancels a running gateway job.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.cancelJob),
     async (params): Promise<ToolResult> => {
       const payload = params as { jobId?: string };
       if (!payload.jobId) return { error: "jobId is required" };
@@ -482,11 +480,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.codexAgent,
-    {
-      displayName: "Start Mac Mini Codex Agent",
-      description: "Runs a local Codex CLI agent job on the Mac mini.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.codexAgent),
     async (params, runCtx): Promise<ToolResult> => {
       const payload = params as { prompt?: string; workspace?: string; cwd?: string; locks?: string[]; timeout_seconds?: number; wait?: boolean; followSeconds?: number; requestId?: string; request_id?: string };
       if (!payload.prompt) return { error: "prompt is required" };
@@ -511,11 +505,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.askKb,
-    {
-      displayName: "Ask Mac Mini KB",
-      description: "Runs obsidian/scripts/ask_kb.py on the Mac mini.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.askKb),
     async (params, runCtx): Promise<ToolResult> => {
       const payload = params as { question?: string; wait?: boolean; followSeconds?: number; timeout_seconds?: number; requestId?: string; request_id?: string };
       if (!payload.question) return { error: "question is required" };
@@ -533,11 +523,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.gbrainQuery,
-    {
-      displayName: "Mac Mini GBrain Query",
-      description: "Runs gbrain query --json on the Mac mini.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.gbrainQuery),
     async (params, runCtx): Promise<ToolResult> => {
       const payload = params as { question?: string; wait?: boolean; followSeconds?: number; timeout_seconds?: number; requestId?: string; request_id?: string };
       if (!payload.question) return { error: "question is required" };
@@ -555,11 +541,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.hermesProject,
-    {
-      displayName: "Start Mac Mini Hermes Project",
-      description: "Runs long-horizon Hermes project work through the Mac mini hermes_project template.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.hermesProject),
     async (params, runCtx): Promise<ToolResult> => {
       const payload = params as {
         prompt?: string;
@@ -603,11 +585,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
 
   ctx.tools.register(
     TOOL_NAMES.hermesRestart,
-    {
-      displayName: "Restart Mac Mini Hermes Gateway",
-      description: "Restarts Hermes gateway through the Mac mini gateway.",
-      parametersSchema: {},
-    },
+    toolDeclaration(TOOL_NAMES.hermesRestart),
     async (params, runCtx): Promise<ToolResult> => {
       const payload = params as { wait?: boolean; followSeconds?: number; requestId?: string; request_id?: string };
       return await startGatewayJob(ctx, runCtx, {
@@ -633,7 +611,8 @@ async function registerDataAndActions(ctx: PluginContext): Promise<void> {
   });
 
   ctx.actions.register("start-job", async (params) => {
-    return await startGatewayJob(ctx, { orgId: String((params as Record<string, unknown>).orgId || "default") }, params as StartJobParams);
+    const orgId = (params as Record<string, unknown>).orgId;
+    return await startGatewayJob(ctx, { orgId: typeof orgId === "string" ? orgId : "" }, params as StartJobParams);
   });
 
   ctx.actions.register("cancel-job", async (params) => {
@@ -667,8 +646,6 @@ const plugin: PaperclipPlugin = definePlugin({
     }
   },
 });
-
-let currentContext: PluginContext | null = null;
 
 export default plugin;
 runWorker(plugin, import.meta.url);

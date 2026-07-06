@@ -85,19 +85,18 @@ gateway events or the terminal result, preferably `discord_thread_url`,
 its normalized summary or compact event output so Rudder agents can cite the
 Discord thread without parsing raw gateway JSON.
 
-## Build Inside A Rudder Checkout
+## Build
 
-Copy this directory into a Rudder checkout, for example:
+This package already lives in the Rudder checkout as a pnpm workspace member
+(`pnpm-workspace.yaml` includes `packages/plugins/local/*`), so `pnpm install`
+at the repo root wires up its dependencies. Build and test it in place:
 
 ```bash
-mkdir -p packages/plugins/local
-cp -R /path/to/rudder-mac-mini-agent-plugin packages/plugins/local/rudder-mac-mini-agent-plugin
-pnpm install
 pnpm --dir packages/plugins/local/rudder-mac-mini-agent-plugin build
 pnpm --dir packages/plugins/local/rudder-mac-mini-agent-plugin test
 ```
 
-Install after the build:
+Install after the build using the package's local path:
 
 ```bash
 RUDDER_API_URL="${RUDDER_API_URL:-http://127.0.0.1:3200}"

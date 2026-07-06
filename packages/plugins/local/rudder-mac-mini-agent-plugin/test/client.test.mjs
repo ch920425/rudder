@@ -281,6 +281,25 @@ test("resolveGatewayToken invalidates cache when secret ref changes", async () =
   assert.deepEqual(refs, ["one", "two"]);
 });
 
+test("resolveGatewayToken ignores an inline token and never resolves a secret", async () => {
+  clearGatewayTokenCache();
+  let calls = 0;
+  const resolve = async () => {
+    calls += 1;
+    return "should-not-be-used";
+  };
+
+  assert.equal(await resolveGatewayToken({ gatewayToken: "inline-dev-token" }, resolve), "");
+  assert.equal(calls, 0);
+});
+
+test("instanceConfigSchema is secret-ref only and rejects an inline gateway token", () => {
+  const schema = manifest.instanceConfigSchema;
+  assert.equal(schema.properties.gatewayToken, undefined);
+  assert.equal(schema.additionalProperties, false);
+  assert.ok(schema.required.includes("gatewayTokenSecretRef"));
+});
+
 test("job-starting tool schemas expose deterministic long polling windows and request ids", () => {
   for (const toolName of [
     "mac_mini_start_job",

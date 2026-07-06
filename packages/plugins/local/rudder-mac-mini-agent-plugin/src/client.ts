@@ -52,7 +52,7 @@ export type GatewayRequestOptions = {
   fetchImpl: GatewayFetch;
 };
 
-export function normalizeGatewayUrl(value: string): string {
+function normalizeGatewayUrl(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) throw new Error("gatewayUrl is required");
   return trimmed.replace(/\/+$/, "");
@@ -141,14 +141,6 @@ export async function fetchJobResult(
     options,
     `/v1/jobs/${encodeURIComponent(jobId)}/result`,
   );
-}
-
-export function latestTerminalEvent(events: GatewayEvent[]): GatewayEvent | null {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
-    if (event.type === "finished") return event;
-  }
-  return null;
 }
 
 export function isTerminalStatus(status: string | undefined): boolean {
