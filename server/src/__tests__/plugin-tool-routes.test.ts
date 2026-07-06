@@ -188,6 +188,75 @@ describe("plugin tool routes", () => {
     expect(dispatcher.executeTool).not.toHaveBeenCalled();
   });
 
+  it("rejects agent plugin execution when the actor has no agentId", async () => {
+    const { app, dispatcher } = createApp({
+      type: "agent",
+      orgId: "organization-1",
+      agentId: undefined,
+      runId: "run-1",
+      source: "agent_key",
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: toolName,
+        parameters: {},
+        runContext,
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: "Agent key cannot execute plugin tools for another agent" });
+    expect(dispatcher.executeTool).not.toHaveBeenCalled();
+  });
+
+  it("rejects agent plugin execution for another agent", async () => {
+    const { app, dispatcher } = createApp({
+      type: "agent",
+      orgId: "organization-1",
+      agentId: "agent-2",
+      runId: "run-1",
+      source: "agent_key",
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: toolName,
+        parameters: {},
+        runContext,
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: "Agent key cannot execute plugin tools for another agent" });
+    expect(dispatcher.executeTool).not.toHaveBeenCalled();
+  });
+
+  it("allows an org-level agent key with no runId to execute for any run in its org", async () => {
+    const { app, dispatcher } = createApp({
+      type: "agent",
+      orgId: "organization-1",
+      agentId: "agent-1",
+      runId: undefined,
+      source: "agent_key",
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: toolName,
+        parameters: {},
+        runContext: { ...runContext, runId: "some-other-run" },
+      });
+
+    expect(res.status).toBe(200);
+    expect(dispatcher.executeTool).toHaveBeenCalledWith(
+      toolName,
+      {},
+      { ...runContext, runId: "some-other-run" },
+    );
+  });
+
   it("preserves board access for plugin tool execution", async () => {
     const { app, dispatcher } = createApp({
       type: "board",

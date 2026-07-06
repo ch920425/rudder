@@ -178,7 +178,6 @@ const manifest: PaperclipPluginManifestV1 = {
         maximum: 500,
       },
     },
-    additionalProperties: false,
   },
   tools: [
     {

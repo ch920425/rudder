@@ -86,10 +86,40 @@ Only commit `Harden Mac mini gateway integration` conflicted (4 files):
 - Bundled-skill node:test suites wired to `pnpm run test:bundled-skills`.
 - Plugin README build/install instructions updated to workspace reality.
 
+## Adversarial review follow-ups (applied)
+
+A multi-agent review of the rebased delta produced verified findings; the
+ones fixed here:
+
+- Dropped `additionalProperties: false` from the plugin
+  `instanceConfigSchema` (ajv-validated) — it was gratuitous strictness that
+  risked locking a stored config out of save/test if a legacy `gatewayToken`
+  key were present. Tool `parametersSchema` is advisory only (no runtime
+  param validation), so manifest-derived registration introduced no
+  param-rejection regression.
+- `renderManagedCodexMcpServersConfigEntries` now dedupes post-trim name
+  collisions (no duplicate `[mcp_servers.x]` TOML tables), skips servers that
+  would render as a bare header, and returns the set actually written so the
+  "Enabled N managed Codex MCP servers" log is accurate and a skip warning is
+  emitted for dropped entries.
+- Wired the plugin package and bundled-skill node:test suites into
+  `pnpm test:run` via `test:node` so they cannot silently rot.
+- Added authz denial tests for the agent plugin-tool route and filter tests
+  for the managed-MCP renderer.
+
+Not changed (pre-existing fork design, single-user local_trusted):
+run-scoped-key vs org-level-key run binding on `/plugins/tools/execute` is
+intentional; `runContext.projectId` is contextual metadata, not an isolation
+boundary. Token cache serves a stale bearer only if a secret's value rotates
+under an unchanged ref until worker restart — rare and restart-resolved.
+
 ## Verification
 
 - Baseline before rebase: 86 targeted tests green.
-- After: plugin 24/24, codex-local + plugin-route suites 46/46 + 5/5,
-  bundled skills 23/23, `pnpm -r typecheck` clean, `pnpm lint`,
-  `pnpm test:run`, `pnpm build`, `pnpm desktop:verify` (packaged smoke)
-  before hand-off; live E2E Mac mini gateway call after desktop reinstall.
+- After: full `pnpm lint`, `pnpm -r typecheck`, `pnpm test:run` (vitest +
+  node:test suites), `pnpm build`, and `pnpm desktop:verify` (packaged
+  smoke) pass. Live E2E through the installed 0.4.3 desktop app: plugin
+  `sj.mac-mini-agent` active with 10 tools; `mac_mini_health`,
+  `mac_mini_gbrain_query`, and `mac_mini_ask_kb` executed end-to-end against
+  the Mac mini gateway over Tailscale with correct job-id/terminal-result
+  semantics.

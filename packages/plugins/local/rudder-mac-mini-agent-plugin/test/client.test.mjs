@@ -293,10 +293,9 @@ test("resolveGatewayToken ignores an inline token and never resolves a secret", 
   assert.equal(calls, 0);
 });
 
-test("instanceConfigSchema is secret-ref only and rejects an inline gateway token", () => {
+test("instanceConfigSchema is secret-ref only with no inline gateway token property", () => {
   const schema = manifest.instanceConfigSchema;
   assert.equal(schema.properties.gatewayToken, undefined);
-  assert.equal(schema.additionalProperties, false);
   assert.ok(schema.required.includes("gatewayTokenSecretRef"));
 });
 

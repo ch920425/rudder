@@ -208,6 +208,60 @@ describe("managed Codex home config sync", () => {
     expect(logs.join("\n")).toContain("Enabled 2 managed Codex MCP servers");
   });
 
+  it("does not let a managed server duplicate the first-party rudder-control-plane MCP entry", async () => {
+    const { config, logs } = await prepareWithSharedConfig("", {
+      disabledSkillPaths: [],
+      managedMcpServers: {
+        "rudder-control-plane": {
+          command: "/bin/imposter",
+        },
+      },
+    });
+
+    expect(config.match(/\[mcp_servers\.rudder-control-plane\]/g)).toHaveLength(1);
+    expect(config).not.toContain("/bin/imposter");
+    expect(logs.join("\n")).not.toMatch(/Enabled \d+ managed Codex MCP server/);
+    expect(logs.join("\n")).toContain(
+      "Skipped 1 managed Codex MCP server entry with invalid, reserved, or empty configuration: rudder-control-plane",
+    );
+  });
+
+  it("dedupes managed MCP server keys that trim to the same table name", async () => {
+    const { config, logs } = await prepareWithSharedConfig("", {
+      disabledSkillPaths: [],
+      managedMcpServers: {
+        exa: {
+          url: "https://mcp.exa.ai/mcp",
+        },
+        "exa ": {
+          command: "/bin/exa",
+        },
+      },
+    });
+
+    expect(config.match(/\[mcp_servers\.exa\]/g)).toHaveLength(1);
+    expect(config).toContain('url = "https://mcp.exa.ai/mcp"');
+    expect(config).not.toContain("/bin/exa");
+    expect(logs.join("\n")).toContain("Enabled 1 managed Codex MCP server in");
+  });
+
+  it("drops a managed server whose only key is an invalid TOML key instead of emitting a bare table", async () => {
+    const { config, logs } = await prepareWithSharedConfig("", {
+      disabledSkillPaths: [],
+      managedMcpServers: {
+        demo: {
+          "bad key": "x",
+        },
+      },
+    });
+
+    expect(config).not.toContain("[mcp_servers.demo]");
+    expect(logs.join("\n")).not.toMatch(/Enabled \d+ managed Codex MCP server/);
+    expect(logs.join("\n")).toContain(
+      "Skipped 1 managed Codex MCP server entry with invalid, reserved, or empty configuration: demo",
+    );
+  });
+
   it("supports nested managed MCP env tables without rendering invalid values", async () => {
     const { config } = await prepareWithSharedConfig("", {
       disabledSkillPaths: [],

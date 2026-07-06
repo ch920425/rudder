@@ -280,21 +280,39 @@ function renderTomlScalar(value: unknown): string | null {
   return null;
 }
 
+type RenderedManagedMcpServers = {
+  content: string;
+  /** Names of servers actually written to the config, after filtering. */
+  renderedNames: string[];
+  /** Names dropped for being reserved, invalid, or rendering to an empty table. */
+  droppedNames: string[];
+};
+
 function renderManagedCodexMcpServersConfigEntries(
   servers: Record<string, Record<string, unknown>> | undefined,
-): string {
-  if (!servers) return "";
+): RenderedManagedMcpServers {
+  if (!servers) return { content: "", renderedNames: [], droppedNames: [] };
 
-  const normalizedEntries = Object.entries(servers)
-    .map(([name, config]) => [name.trim(), config] as const)
-    // The first-party Rudder MCP server is always injected separately; a managed entry
-    // with the same name would emit a duplicate TOML table and break the config.
-    .filter(([name, config]) => name.length > 0 && name !== RUDDER_MCP_SERVER_NAME && isValidManagedMcpServerName(name) && isPlainRecord(config))
-    .sort(([left], [right]) => left.localeCompare(right));
+  const droppedNames: string[] = [];
+  // Dedupe on the trimmed name so two keys that trim to the same table
+  // (e.g. "exa" and "exa ") cannot emit a duplicate [mcp_servers.exa] table,
+  // which the TOML parser rejects. First trimmed occurrence wins.
+  const byName = new Map<string, Record<string, unknown>>();
+  for (const [rawName, config] of Object.entries(servers)) {
+    const name = rawName.trim();
+    // The first-party Rudder MCP server is always injected separately; a managed
+    // entry with the same name would emit a duplicate TOML table and break the config.
+    if (name.length === 0 || name === RUDDER_MCP_SERVER_NAME || !isValidManagedMcpServerName(name) || !isPlainRecord(config)) {
+      if (name.length > 0) droppedNames.push(name);
+      continue;
+    }
+    if (!byName.has(name)) byName.set(name, config);
+  }
 
-  if (normalizedEntries.length === 0) return "";
+  const normalizedEntries = [...byName.entries()].sort(([left], [right]) => left.localeCompare(right));
 
   const sections: string[] = [];
+  const renderedNames: string[] = [];
   for (const [name, config] of normalizedEntries) {
     const scalarLines: string[] = [];
     const nestedSections: string[] = [];
@@ -320,6 +338,14 @@ function renderManagedCodexMcpServersConfigEntries(
         ...nestedLines,
       ].join("\n"));
     }
+    // A server whose keys all filtered out would render as a bare
+    // [mcp_servers.<name>] header with no command/url, which Codex rejects.
+    // Drop it instead of emitting an invalid table.
+    if (scalarLines.length === 0 && nestedSections.length === 0) {
+      droppedNames.push(name);
+      continue;
+    }
+    renderedNames.push(name);
     sections.push([
       `[mcp_servers.${name}]`,
       ...scalarLines,
@@ -327,7 +353,7 @@ function renderManagedCodexMcpServersConfigEntries(
     ].join("\n"));
   }
 
-  return sections.join("\n\n");
+  return { content: sections.join("\n\n"), renderedNames, droppedNames };
 }
 
 function sanitizeCodexConfigToml(content: string): {
@@ -632,8 +658,8 @@ async function syncManagedCodexConfigToml(
   const pluginsDisabled = ensureCodexPluginsDisabled(bundledSkillsDisabled.content);
   const baseContent = pluginsDisabled.content.replace(/\s+$/u, "");
   const disabledSkillConfigEntries = renderDisabledCodexSkillConfigEntries(isolationSurface.disabledSkillPaths);
-  const managedMcpConfigEntries = renderManagedCodexMcpServersConfigEntries(isolationSurface.managedMcpServers);
-  const mergedContent = [baseContent, await renderRudderMcpCodexConfig(moduleDir, mcpEnv), managedMcpConfigEntries, disabledSkillConfigEntries].filter((part) => part.length > 0).join("\n\n");
+  const managedMcp = renderManagedCodexMcpServersConfigEntries(isolationSurface.managedMcpServers);
+  const mergedContent = [baseContent, await renderRudderMcpCodexConfig(moduleDir, mcpEnv), managedMcp.content, disabledSkillConfigEntries].filter((part) => part.length > 0).join("\n\n");
   const nextContent = mergedContent.length > 0 ? `${mergedContent}\n` : "";
 
   if (existingTargetContent === null || nextContent !== existingTargetContent) {
@@ -690,11 +716,16 @@ async function syncManagedCodexConfigToml(
     );
   }
 
-  const managedMcpServerCount = Object.keys(isolationSurface.managedMcpServers ?? {}).length;
-  if (managedMcpServerCount > 0) {
+  if (managedMcp.renderedNames.length > 0) {
     await onLog(
       "stdout",
-      `[rudder] Enabled ${managedMcpServerCount} managed Codex MCP server${managedMcpServerCount === 1 ? "" : "s"} in ${target}.\n`,
+      `[rudder] Enabled ${managedMcp.renderedNames.length} managed Codex MCP server${managedMcp.renderedNames.length === 1 ? "" : "s"} in ${target}.\n`,
+    );
+  }
+  if (managedMcp.droppedNames.length > 0) {
+    await onLog(
+      "stderr",
+      `[rudder] Skipped ${managedMcp.droppedNames.length} managed Codex MCP server entr${managedMcp.droppedNames.length === 1 ? "y" : "ies"} with invalid, reserved, or empty configuration: ${managedMcp.droppedNames.join(", ")}\n`,
     );
   }
 }
