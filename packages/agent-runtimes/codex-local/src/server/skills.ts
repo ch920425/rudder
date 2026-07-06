@@ -14,27 +14,11 @@ import {
   discoverExternalCodexSkillDisablePaths,
   realizeManagedCodexSkillEntries,
   resolveManagedCodexHomeDir,
+  resolveManagedMcpServers,
   resolveTrustedOperatorHome,
 } from "./codex-home.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
-
-function parseObject(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function resolveManagedMcpServers(config: Record<string, unknown>): Record<string, Record<string, unknown>> {
-  const raw = parseObject(config.managedMcpServers);
-  const servers: Record<string, Record<string, unknown>> = {};
-  for (const [name, value] of Object.entries(raw)) {
-    const serverConfig = parseObject(value);
-    if (Object.keys(serverConfig).length === 0) continue;
-    servers[name] = serverConfig;
-  }
-  return servers;
-}
 
 async function buildCodexSkillSnapshot(
   orgId: string,

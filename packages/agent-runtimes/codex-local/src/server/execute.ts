@@ -37,6 +37,7 @@ import {
   prepareManagedCodexHome,
   realizeManagedCodexSkillEntries,
   resolveManagedCodexHomeDir,
+  resolveManagedMcpServers,
   resolveTrustedOperatorHome,
 } from "./codex-home.js";
 import { estimateCodexCostUsd } from "./cost.js";
@@ -232,17 +233,6 @@ async function pruneProviderManagedMemoryState(codexHome: string, onLog: AgentRu
       ).catch(() => {});
     }
   }
-}
-
-function resolveManagedMcpServers(config: Record<string, unknown>): Record<string, Record<string, unknown>> {
-  const raw = parseObject(config.managedMcpServers);
-  const servers: Record<string, Record<string, unknown>> = {};
-  for (const [name, value] of Object.entries(raw)) {
-    const serverConfig = parseObject(value);
-    if (Object.keys(serverConfig).length === 0) continue;
-    servers[name] = serverConfig;
-  }
-  return servers;
 }
 
 function resolveFallbackAgentHome(effectiveCodexHome: string, agentId: string): string {

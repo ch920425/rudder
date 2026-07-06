@@ -5,7 +5,7 @@ import {
   type RudderMcpManagedEnv,
 } from "@rudderhq/agent-runtime-utils";
 import { resolveRudderMcpCliCommand } from "@rudderhq/agent-runtime-utils/rudder-mcp-server";
-import { resolveLocalOperatorHome } from "@rudderhq/agent-runtime-utils/server-utils";
+import { parseObject, resolveLocalOperatorHome } from "@rudderhq/agent-runtime-utils/server-utils";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -31,6 +31,17 @@ export type CodexSkillIsolationSurface = {
   disabledSkillPaths: string[];
   managedMcpServers?: Record<string, Record<string, unknown>>;
 };
+
+export function resolveManagedMcpServers(config: Record<string, unknown>): Record<string, Record<string, unknown>> {
+  const raw = parseObject(config.managedMcpServers);
+  const servers: Record<string, Record<string, unknown>> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    const serverConfig = parseObject(value);
+    if (Object.keys(serverConfig).length === 0) continue;
+    servers[name] = serverConfig;
+  }
+  return servers;
+}
 
 export function resolveTrustedOperatorHome(env: NodeJS.ProcessEnv = process.env): string {
   const home =
