@@ -19,6 +19,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:bundled-skills": "node --test \"server/resources/bundled-skills/mac-mini-agent-tools/tests/*.test.mjs\"",
     "db:generate": "pnpm --filter @rudderhq/db generate",
     "db:migrate": "pnpm --filter @rudderhq/db migrate",
     "secrets:migrate-inline-env": "tsx scripts/migrate-inline-env-secrets.ts",
