@@ -22,6 +22,13 @@ await esbuild.build({
 });
 
 await esbuild.build({
+  entryPoints: ["src/session-summary.ts"],
+  outfile: "dist/session-summary.js",
+  bundle: false,
+  ...common,
+});
+
+await esbuild.build({
   entryPoints: ["src/worker.ts"],
   outfile: "dist/worker.js",
   bundle: true,

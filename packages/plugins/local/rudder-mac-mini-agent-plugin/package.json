@@ -8,6 +8,7 @@
     "build": "node ./scripts/build.mjs",
     "pretest": "pnpm run build",
     "test": "node --test test/*.test.mjs",
+    "test:session-summary-coverage": "pnpm run build && node --experimental-test-coverage --test-coverage-include='dist/session-summary.js' --test-coverage-branches=95 --test test/session-summary.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "rudderPlugin": {

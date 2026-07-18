@@ -327,6 +327,9 @@ test("job-starting tool schemas expose deterministic long polling windows and re
     assert.ok(tool, `missing tool ${toolName}`);
     assert.equal(tool.parametersSchema.properties.followSeconds.maximum, 3600);
     assert.ok(tool.parametersSchema.properties.requestId, `missing requestId for ${toolName}`);
+    assert.deepEqual(tool.parametersSchema.properties.persistSessionSummary.enum, ["auto", "always", "never"]);
+    assert.equal(tool.parametersSchema.properties.sessionSummary.properties.sensitivity.enum.length, 3);
+    assert.equal(tool.parametersSchema.properties.sessionSummary.additionalProperties, false);
   }
 });
 

@@ -230,3 +230,106 @@ test("waited jobs unwrap the live gateway result envelope and preserve array tai
     assert.ok(requests.some((request) => request.url === "/v1/jobs/job-terminal-1/result?tail=50"));
   });
 });
+
+test("remote follow timeout returns a resumable polling handle without duplicating the job", async () => {
+  await withFakeGateway((request) => {
+    if (request.method === "POST" && request.url === "/v1/jobs") {
+      return { body: { job: { id: "job-running-1", status: "running" }, events_url: "/v1/jobs/job-running-1/events" } };
+    }
+    if (request.url === "/v1/jobs/job-running-1/events?follow=0&after=0") return { body: [] };
+    if (request.url === "/v1/jobs/job-running-1") return { body: { job: { id: "job-running-1", status: "running" } } };
+    return { status: 404, body: { error: { code: "unexpected_request" } } };
+  }, async ({ gatewayUrl, requests }) => {
+    const harness = createTestHarness({ manifest, config: { gatewayUrl, gatewayTokenSecretRef: "gateway-token" } });
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool("mac_mini_start_job", {
+      template: "gbrain_query",
+      params: { question: "long remote query" },
+      requestId: "req-running-1",
+      wait: true,
+      followSeconds: 0,
+    }, { orgId: "org-1" });
+    assert.equal(result.data.timedOut, true);
+    assert.equal(result.data.nextAction, "continue_polling");
+    assert.equal(result.data.resultReady, false);
+    assert.match(result.content, /Call mac_mini_job_status with this job id/);
+    assert.equal(requests.filter((request) => request.method === "POST" && request.url === "/v1/jobs").length, 1);
+  });
+});
+
+test("start job forwards bounded client-asserted Rudder provenance", async () => {
+  await withFakeGateway(() => ({
+    body: {
+      job: { id: "job-summary-1", status: "running", workspace: "obsidian" },
+      events_url: "/v1/jobs/job-summary-1/events",
+    },
+  }), async ({ gatewayUrl, requests }) => {
+    const harness = createTestHarness({
+      manifest,
+      config: { gatewayUrl, gatewayTokenSecretRef: "gateway-token" },
+    });
+    await plugin.definition.setup(harness.ctx);
+
+    await harness.executeTool("mac_mini_start_job", {
+      template: "codex_agent",
+      workspace: "obsidian",
+      requestId: "request-summary-1",
+      wait: false,
+      persistSessionSummary: "always",
+      material: true,
+      sessionSummary: {
+        title: "Remote Obsidian maintenance",
+        summary: "Updated the canonical workflow.",
+        changes: ["Added deterministic intake routing."],
+        tests: ["Production-shaped replay passed."],
+        decisions: [],
+        failures: [],
+        nextSteps: ["Run local promotion."],
+        resumePointer: "04-Artifacts/Docs/spec.md",
+        sensitivity: "private",
+      },
+    }, {
+      orgId: "org-1",
+      agentId: "agent-1",
+      runId: "run-1",
+      projectId: "project-1",
+    });
+
+    const body = requests[0].body;
+    assert.equal(body.persist_session_summary, "always");
+    assert.equal(body.material, true);
+    assert.equal(body.client_producer_id, "rudder-mac-mini-agent-plugin");
+    assert.deepEqual(body.client_provenance, {
+      client_family: "rudder",
+      organization_id: "org-1",
+      agent_id: "agent-1",
+      run_id: "run-1",
+      project_id: "project-1",
+      request_id: "request-summary-1",
+    });
+    assert.equal(body.session_summary.schema_version, "session_summary_v1");
+    assert.equal(body.session_summary.next_steps[0], "Run local promotion.");
+    assert.equal(body.session_summary.resume_pointer, "04-Artifacts/Docs/spec.md");
+  });
+});
+
+test("old start job calls omit all session summary wire fields", async () => {
+  await withFakeGateway(() => ({
+    body: { job: { id: "job-legacy-1", status: "running" }, events_url: "/v1/jobs/job-legacy-1/events" },
+  }), async ({ gatewayUrl, requests }) => {
+    const harness = createTestHarness({
+      manifest,
+      config: { gatewayUrl, gatewayTokenSecretRef: "gateway-token" },
+    });
+    await plugin.definition.setup(harness.ctx);
+    await harness.executeTool("mac_mini_start_job", {
+      template: "git_status",
+      requestId: "legacy-request",
+      wait: false,
+    }, { orgId: "org-1", agentId: "agent-1", runId: "run-1" });
+    const body = requests[0].body;
+    for (const field of ["persist_session_summary", "session_summary", "material", "client_producer_id", "client_provenance"]) {
+      assert.equal(Object.hasOwn(body, field), false, `legacy body unexpectedly included ${field}`);
+    }
+  });
+});

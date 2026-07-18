@@ -24,6 +24,16 @@ payload hash, then retry only with the same id and identical payload. A gateway
 idempotency conflict is terminal for the retry path and should be reported to
 the user instead of starting a second job.
 
+Job-starting tools also accept optional `sessionSummary`,
+`persistSessionSummary` (`auto`, `always`, or `never`), and `material`. When a
+summary is present, the worker normalizes it to `session_summary_v1`, injects
+fixed client-producer identity plus explicitly client-asserted Rudder
+org/agent/run/project/request provenance,
+and forwards only bounded summary fields. Calls that omit `sessionSummary`
+omit every new wire field, preserving old-client request bodies exactly. The
+Mac connector owns validation, redaction, policy evaluation, and outbox
+durability; Rudder never writes the vault directly.
+
 Terminal jobs expose the Mac gateway result contract through both waited starts
 and `mac_mini_job_status`:
 
@@ -94,7 +104,12 @@ at the repo root wires up its dependencies. Build and test it in place:
 ```bash
 pnpm --dir packages/plugins/local/rudder-mac-mini-agent-plugin build
 pnpm --dir packages/plugins/local/rudder-mac-mini-agent-plugin test
+pnpm --dir packages/plugins/local/rudder-mac-mini-agent-plugin test:session-summary-coverage
 ```
+
+The focused coverage command fails below 95% branch coverage for the additive
+session-summary wire module; the normal package suite remains the full plugin
+regression gate.
 
 Install after the build using the package's local path:
 

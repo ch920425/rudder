@@ -26,6 +26,12 @@ import {
 } from "./constants.js";
 import { normalizeDiscordThreadRelay } from "./discord-relay.js";
 import manifest from "./manifest.js";
+import {
+  buildSessionSummaryRequestFields,
+  sessionSummaryStartFields,
+  type SessionSummaryRunIdentity,
+  type SessionSummaryStartParams,
+} from "./session-summary.js";
 import { resolveGatewayToken } from "./token-cache.js";
 
 const INLINE_GATEWAY_BODY_LIMIT_BYTES = 1_000_000;
@@ -52,7 +58,7 @@ type PluginConfig = {
   maxInlineEvents?: number;
 };
 
-type StartJobParams = {
+type StartJobParams = SessionSummaryStartParams & {
   requestId?: string;
   request_id?: string;
   template?: string;
@@ -66,6 +72,8 @@ type StartJobParams = {
   wait?: boolean;
   followSeconds?: number;
 };
+
+type RunContextIdentity = SessionSummaryRunIdentity;
 
 type UploadArtifactParams = {
   content?: string;
@@ -322,7 +330,7 @@ function resultContent(jobId: string, job: GatewayJob, terminalResult: GatewayTe
 
 async function startGatewayJob(
   ctx: PluginContext,
-  runCtx: { orgId: string },
+  runCtx: RunContextIdentity,
   params: StartJobParams,
 ): Promise<ToolResult> {
   const config = await getConfig(ctx);
@@ -339,6 +347,7 @@ async function startGatewayJob(
     mutating: params.mutating,
     timeout_seconds: params.timeout_seconds,
     description: params.description,
+    ...buildSessionSummaryRequestFields(params, runCtx, requestId),
   };
   const prepared = await maybeUploadOversizedJobBody(options, body);
   const created = await gatewayRequest<{ job: GatewayJob; events_url: string }>(options, "/v1/jobs", {
@@ -482,7 +491,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     TOOL_NAMES.codexAgent,
     toolDeclaration(TOOL_NAMES.codexAgent),
     async (params, runCtx): Promise<ToolResult> => {
-      const payload = params as { prompt?: string; workspace?: string; cwd?: string; locks?: string[]; timeout_seconds?: number; wait?: boolean; followSeconds?: number; requestId?: string; request_id?: string };
+      const payload = params as StartJobParams & { prompt?: string; locks?: string[] };
       if (!payload.prompt) return { error: "prompt is required" };
       return await startGatewayJob(ctx, runCtx, {
         requestId: payload.requestId ?? payload.request_id,
@@ -499,6 +508,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
         wait: payload.wait,
         followSeconds: payload.followSeconds,
         description: "Rudder-requested Codex local agent job",
+        ...sessionSummaryStartFields(payload),
       });
     },
   );
@@ -507,7 +517,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     TOOL_NAMES.askKb,
     toolDeclaration(TOOL_NAMES.askKb),
     async (params, runCtx): Promise<ToolResult> => {
-      const payload = params as { question?: string; wait?: boolean; followSeconds?: number; timeout_seconds?: number; requestId?: string; request_id?: string };
+      const payload = params as StartJobParams & { question?: string };
       if (!payload.question) return { error: "question is required" };
       return await startGatewayJob(ctx, runCtx, {
         requestId: payload.requestId ?? payload.request_id,
@@ -517,6 +527,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
         followSeconds: payload.followSeconds,
         timeout_seconds: payload.timeout_seconds,
         description: "Rudder ask_kb request",
+        ...sessionSummaryStartFields(payload),
       });
     },
   );
@@ -525,7 +536,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     TOOL_NAMES.gbrainQuery,
     toolDeclaration(TOOL_NAMES.gbrainQuery),
     async (params, runCtx): Promise<ToolResult> => {
-      const payload = params as { question?: string; wait?: boolean; followSeconds?: number; timeout_seconds?: number; requestId?: string; request_id?: string };
+      const payload = params as StartJobParams & { question?: string };
       if (!payload.question) return { error: "question is required" };
       return await startGatewayJob(ctx, runCtx, {
         requestId: payload.requestId ?? payload.request_id,
@@ -535,6 +546,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
         followSeconds: payload.followSeconds,
         timeout_seconds: payload.timeout_seconds,
         description: "Rudder gbrain query request",
+        ...sessionSummaryStartFields(payload),
       });
     },
   );
@@ -543,7 +555,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     TOOL_NAMES.hermesProject,
     toolDeclaration(TOOL_NAMES.hermesProject),
     async (params, runCtx): Promise<ToolResult> => {
-      const payload = params as {
+      const payload = params as StartJobParams & {
         prompt?: string;
         commit?: boolean;
         push?: boolean;
@@ -551,11 +563,6 @@ async function registerTools(ctx: PluginContext): Promise<void> {
         target_branch?: string;
         discordThread?: unknown;
         discord_thread?: unknown;
-        requestId?: string;
-        request_id?: string;
-        wait?: boolean;
-        followSeconds?: number;
-        timeout_seconds?: number;
       };
       if (!payload.prompt) return { error: "prompt is required" };
       const requestId = payload.requestId ?? payload.request_id;
@@ -579,6 +586,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
         wait: payload.wait,
         followSeconds: payload.followSeconds,
         description: "Rudder Hermes project request",
+        ...sessionSummaryStartFields(payload),
       });
     },
   );
@@ -587,13 +595,14 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     TOOL_NAMES.hermesRestart,
     toolDeclaration(TOOL_NAMES.hermesRestart),
     async (params, runCtx): Promise<ToolResult> => {
-      const payload = params as { wait?: boolean; followSeconds?: number; requestId?: string; request_id?: string };
+      const payload = params as StartJobParams;
       return await startGatewayJob(ctx, runCtx, {
         requestId: payload.requestId ?? payload.request_id,
         template: "hermes_gateway_restart",
         wait: payload.wait,
         followSeconds: payload.followSeconds,
         description: "Rudder Hermes gateway restart request",
+        ...sessionSummaryStartFields(payload),
       });
     },
   );

@@ -1,6 +1,44 @@
 import type { PaperclipPluginManifestV1 } from "@rudderhq/plugin-sdk";
 import { DEFAULT_GATEWAY_URL, PLUGIN_ID, PLUGIN_VERSION, TOOL_NAMES } from "./constants.js";
 
+const sessionSummarySchema = {
+  type: "object",
+  description: "Optional bounded session_summary_v1 record. Raw prompts, stdout, stderr, credentials, and command streams are forbidden.",
+  required: ["title", "summary"],
+  properties: {
+    title: { type: "string", minLength: 1, maxLength: 200 },
+    summary: { type: "string", minLength: 1, maxLength: 2000 },
+    changes: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 500 } },
+    tests: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 500 } },
+    decisions: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 500 } },
+    failures: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 500 } },
+    nextSteps: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 500 } },
+    resumePointer: { type: "string", minLength: 1, maxLength: 1000 },
+    sensitivity: { type: "string", enum: ["normal", "private", "restricted"], default: "normal" },
+    identifiers: {
+      type: "object",
+      maxProperties: 20,
+      additionalProperties: { type: "string", minLength: 1, maxLength: 300 },
+    },
+  },
+  additionalProperties: false,
+} as const;
+
+const sessionSummaryProperties = {
+  persistSessionSummary: {
+    type: "string",
+    enum: ["auto", "always", "never"],
+    default: "auto",
+    description: "auto persists material/mutating/failed work; always requests persistence; never keeps runtime evidence only.",
+  },
+  sessionSummary: sessionSummarySchema,
+  material: {
+    type: "boolean",
+    default: false,
+    description: "Marks a successful non-mutating job as materially worth persisting when policy is auto.",
+  },
+} as const;
+
 const jobParametersSchema = {
   type: "object",
   properties: {
@@ -53,6 +91,7 @@ const jobParametersSchema = {
       maximum: 3600,
       default: 120,
     },
+    ...sessionSummaryProperties,
   },
   additionalProperties: false,
 } as const;
@@ -252,6 +291,7 @@ const manifest: PaperclipPluginManifestV1 = {
           timeout_seconds: { type: "number", minimum: 1 },
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
+          ...sessionSummaryProperties,
         },
         additionalProperties: false,
       },
@@ -269,6 +309,7 @@ const manifest: PaperclipPluginManifestV1 = {
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
           timeout_seconds: { type: "number", minimum: 1 },
+          ...sessionSummaryProperties,
         },
         additionalProperties: false,
       },
@@ -286,6 +327,7 @@ const manifest: PaperclipPluginManifestV1 = {
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
           timeout_seconds: { type: "number", minimum: 1 },
+          ...sessionSummaryProperties,
         },
         additionalProperties: false,
       },
@@ -308,6 +350,7 @@ const manifest: PaperclipPluginManifestV1 = {
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
           timeout_seconds: { type: "number", minimum: 1, default: 3600 },
+          ...sessionSummaryProperties,
         },
         additionalProperties: false,
       },
@@ -322,6 +365,7 @@ const manifest: PaperclipPluginManifestV1 = {
           requestId: { type: "string" },
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
+          ...sessionSummaryProperties,
         },
         additionalProperties: false,
       },
