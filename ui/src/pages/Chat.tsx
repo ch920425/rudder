@@ -7,11 +7,12 @@ import { chatsApi } from "@/api/chats";
 import { ApiError } from "@/api/client";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { issuesApi } from "@/api/issues";
+import { messengerApi } from "@/api/messenger";
 import { organizationSkillsApi } from "@/api/organizationSkills";
 import { organizationsApi } from "@/api/orgs";
 import { projectsApi } from "@/api/projects";
 import { AgentIcon } from "@/components/AgentIconPicker";
-import { type MarkdownLinkClickHandler } from "@/components/MarkdownBody";
+import { MarkdownBody, type MarkdownLinkClickHandler } from "@/components/MarkdownBody";
 import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
 import { ProjectIcon } from "@/components/ProjectIdentity";
 import type { MarkdownSkillReferencePreview } from "@/components/SkillReferenceToken";
@@ -21,6 +22,9 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -59,13 +63,22 @@ import {
   readChatScopedState,
   shouldShowMessageDuringActiveStream,
 } from "@/lib/chat-stream-state";
+import { displayChatTitle } from "@/lib/chat-title";
 import { readDesktopShell } from "@/lib/desktop-shell";
 import type { AtomicInlineTokenElement } from "@/lib/inline-token-dom";
 import { resolveLocalFileTarget } from "@/lib/local-file-targets";
 import { buildMarkdownMentionOptions } from "@/lib/markdown-mention-options";
 import { mentionChipNavigationPath, parseMentionChipHref } from "@/lib/mention-chips";
 import { rememberMessengerPath } from "@/lib/messenger-memory";
-import { invalidateMessengerThreadSummaryQueries, markMessengerChatReadInCache, upsertMessengerThreadSummaryQueries } from "@/lib/messenger-query-cache";
+import {
+  archiveMessengerChatInCache,
+  cancelMessengerChatRenameQueries,
+  invalidateMessengerThreadSummaryQueries,
+  markMessengerChatPinnedInCache,
+  markMessengerChatReadInCache,
+  renameMessengerChatInCache,
+  upsertMessengerThreadSummaryQueries,
+} from "@/lib/messenger-query-cache";
 import { toOrganizationRelativePath } from "@/lib/organization-routes";
 import {
   appendSkillReferencesToDraft,
@@ -74,6 +87,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import {
+  buildChatMentionHref,
   type ChatConversation,
   type ChatMessage,
   type ChatOperationProposalDecisionAction,
@@ -86,16 +100,24 @@ import {
   Bot,
   Boxes,
   ChevronDown,
+  Copy,
   Folder,
+  FolderInput,
+  FolderPlus,
   GitFork,
   ListChecks,
   Loader2,
+  Mail,
+  MailOpen,
   MoreHorizontal,
+  PanelRight,
   Paperclip,
   Pencil,
+  PencilLine,
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Square,
   Trash2,
   X
@@ -104,7 +126,8 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSPr
 import { createPortal } from "react-dom";
 import { ChatAttachmentPreviewDialog, PendingAttachmentPreview } from "./Chat.attachments";
 import { AskUserPanel, AssistantDraftItem, ChatMessageItem, ChatMessagesLoadingState, LazyStreamTranscriptItem, OptimisticUserDraftItem, StreamTranscriptItem, chatIssueApprovalPayloadWithProposalOverride } from "./Chat.messages";
-import { ASK_USER_ANSWER_PREFIX, ApprovalAction, AttachmentPreviewState, ChatBranchPreview, ChatEmptyStatePromptOptions, ChatEmptyStateRecentConversations, EMPTY_STATE_PROMPT_GROUPS, EmptyStatePromptLabel, INTERRUPTED_CHAT_CONTINUATION_PROMPT, NO_CHAT_AGENT_LABEL, NO_PROJECT_ID, PLAN_MODE_HELP_TEXT, approvalNeedsAction, askUserAnswerFromMessage, askUserRequestFromMessage, buildChatProposalRejectFeedbackPrompt, buildChatProposalRevisionPrompt, buildDraftChatContextLinks, buildMessengerChatThreadSummary, chatEmptyStateHeading, composerMenuPositionForAnchor, computeDisplayedChatMessages, conversationDisplayTitle, draftIssueContextLabel, findLatestUnansweredAskUserMessage, findRetrySourceUserMessage, formatChatPrimaryIssueBreadcrumb, isAskUserMessageAnswered, isChatAgentSelectionLocked, isChatProjectSelectionLocked, isUserVisibleIncomingChatMessage, issueProposalFromMessage, materializePendingAttachment, mergeChatConversationsForStatus, mergeChatMessages, operationProposalFromMessage, operationProposalStatusFromMessage, parseAskUserAnswerMessage, pendingAttachmentKey, projectContextId, projectDisplayName, rememberChatProjectId, rememberChatProjectIdForAgent, resolveDefaultDraftChatProjectId, resolveDraftIssueContext, scrollChatMessagesToBottom, shouldAttachApprovalFeedbackSystemMessage, shouldAttachIssueCreatedSystemMessage, shouldHandlePlainChatLinkClick, withOptimisticOutgoingMessage, withOptimisticPlanMode } from "./Chat.parts";
+import { ASK_USER_ANSWER_PREFIX, ApprovalAction, AttachmentPreviewState, ChatBranchPreview, ChatEmptyStatePromptOptions, ChatEmptyStateRecentConversations, EMPTY_STATE_PROMPT_GROUPS, EmptyStatePromptLabel, INTERRUPTED_CHAT_CONTINUATION_PROMPT, NO_CHAT_AGENT_LABEL, NO_PROJECT_ID, PLAN_MODE_HELP_TEXT, approvalNeedsAction, askUserAnswerFromMessage, askUserRequestFromMessage, buildChatProposalRejectFeedbackPrompt, buildChatProposalRevisionPrompt, buildDraftChatContextLinks, buildMessengerChatThreadSummary, chatEmptyStateHeading, chatSidePanelTargetFromHref, composerMenuPositionForAnchor, computeDisplayedChatMessages, conversationDisplayTitle, draftIssueContextLabel, findLatestUnansweredAskUserMessage, findRetrySourceUserMessage, formatChatPrimaryIssueBreadcrumb, isAskUserMessageAnswered, isChatAgentSelectionLocked, isChatProjectSelectionLocked, isUserVisibleIncomingChatMessage, issueProposalFromMessage, materializePendingAttachment, mergeChatConversationsForStatus, mergeChatMessages, operationProposalFromMessage, operationProposalStatusFromMessage, parseAskUserAnswerMessage, pendingAttachmentKey, projectContextId, projectDisplayName, rememberChatProjectId, rememberChatProjectIdForAgent, resolveDefaultDraftChatProjectId, resolveDraftIssueContext, scrollChatMessagesToBottom, shouldAttachApprovalFeedbackSystemMessage, shouldAttachIssueCreatedSystemMessage, shouldHandlePlainChatLinkClick, withOptimisticOutgoingMessage, withOptimisticPlanMode, type ChatSidePanelTarget } from "./Chat.parts";
+import { ChatSidePanel } from "./Chat.side-panel";
 export * from "./Chat.attachments";
 export * from "./Chat.messages";
 export * from "./Chat.parts";
@@ -116,8 +139,327 @@ export function Chat() { const { selectedOrganizationId } = useOrganization();
 function clipboardAttachmentPayloadKey(file: File) {
   return `${file.name.trim()}\u0000${file.type.trim().toLowerCase()}\u0000${file.size}`;
 }
+function isExternalBoundConversation(conversation: ChatConversation | null | undefined) {
+  return conversation?.mutability === "external_bound_chat";
+}
+function escapeMarkdownLinkLabel(value: string) {
+  return value.replace(/\\/g, "\\\\").replace(/]/g, "\\]");
+}
+function chatReferenceMarkdown(conversation: Pick<ChatConversation, "id" | "title" | "summary">) {
+  const label = escapeMarkdownLinkLabel(displayChatTitle(conversation).trim() || "Chat");
+  return `[${label}](${buildChatMentionHref(conversation.id)})`;
+}
+function chatMessageJumpTargetFromHref(href: string) {
+  try {
+    const url = new URL(href, "http://rudder.local");
+    if (url.protocol !== "chat:") return null;
+
+    const conversationId = `${url.hostname}${url.pathname}`.replace(/^\/+/, "").trim();
+    const messageId = (url.searchParams.get("messageId") ?? url.searchParams.get("targetMessageId") ?? "").trim();
+    if (!conversationId || !messageId) return null;
+    return { conversationId, messageId };
+  } catch {
+    return null;
+  }
+}
+function findChatMessageElement(root: HTMLElement, messageId: string) {
+  const candidates = root.querySelectorAll<HTMLElement>("[data-message-id]");
+  return Array.from(candidates).find((element) => element.dataset.messageId === messageId) ?? null;
+}
+function findChatMessageHighlightElement(target: HTMLElement) {
+  return target.querySelector<HTMLElement>("[data-message-highlight-target='true']") ?? target;
+}
+function revealChatMessageElement(target: HTMLElement) {
+  const highlightTarget = findChatMessageHighlightElement(target);
+  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  target.classList.remove("chat-message-jump-highlight");
+  highlightTarget.classList.remove("chat-message-jump-highlight");
+  void highlightTarget.offsetWidth;
+  highlightTarget.classList.add("chat-message-jump-highlight");
+  window.setTimeout(() => { highlightTarget.classList.remove("chat-message-jump-highlight"); }, 1800);
+}
 const RECENT_PROJECT_CONVERSATION_INITIAL_LIMIT = 5;
 const RECENT_PROJECT_CONVERSATION_LOAD_INCREMENT = 10;
+const CHAT_LIST_PREVIEW_LIMIT = 40;
+const CHAT_ISSUE_MENTION_LIMIT = 50;
+const CHAT_SCROLL_MAP_USER_MESSAGE_THRESHOLD = 5;
+const CHAT_SCROLL_MAP_MAX_MARKERS = 64;
+const CHAT_SCROLL_MAP_PREVIEW_TITLE_LIMIT = 96;
+const CHAT_SCROLL_MAP_PREVIEW_SUMMARY_LIMIT = 180;
+const CHAT_SCROLL_MAP_RAIL_WIDTH_PX = 16;
+const CHAT_SCROLL_MAP_RAIL_GAP_PX = 8;
+const CHAT_SCROLL_MAP_RAIL_LEFT_OFFSET_PX = 12;
+const CHAT_SCROLL_MAP_CONTENT_SAFE_GAP_PX = 28;
+const CHAT_SCROLL_MAP_PREVIEW_WIDTH_PX = 640;
+const CHAT_SCROLL_MAP_PREVIEW_VIEWPORT_MARGIN_PX = 16;
+
+function countScrollMapUserMessages(messages: ChatMessage[]) {
+  return messages.filter((message) =>
+    message.role === "user"
+    && message.kind === "message"
+    && !message.supersededAt
+    && (message.body.trim().length > 0 || message.attachments.length > 0)
+  ).length;
+}
+
+function chatScrollMapPreviewText(message: ChatMessage) {
+  const body = message.body.replace(/\s+/g, " ").trim();
+  if (body) return body.length > 140 ? `${body.slice(0, 137)}...` : body;
+  if (message.attachments.length > 0) {
+    return `${message.attachments.length} attachment${message.attachments.length === 1 ? "" : "s"}`;
+  }
+  if (message.kind === "issue_proposal") return "Issue proposal";
+  if (message.kind === "operation_proposal") return "Operation proposal";
+  if (message.kind === "ask_user") return "Question for the operator";
+  return "Empty message";
+}
+
+function chatScrollMapTextExcerpt(value: string, limit: number) {
+  const text = value.replace(/\s+/g, " ").trim();
+  return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
+}
+
+function findSafeMarkdownExcerptBoundary(source: string, limit: number) {
+  if (source.length <= limit) return source.length;
+
+  let boundary = limit;
+  while (boundary > 0 && !/\s/u.test(source[boundary - 1] ?? "")) {
+    boundary -= 1;
+  }
+  if (boundary < Math.floor(limit * 0.6)) boundary = limit;
+
+  const prefix = source.slice(0, boundary);
+  const lastLinkOpen = prefix.lastIndexOf("](");
+  if (lastLinkOpen >= 0) {
+    const linkClose = source.indexOf(")", lastLinkOpen + 2);
+    if (linkClose >= boundary && linkClose < limit + 96) return linkClose + 1;
+    const labelOpen = source.lastIndexOf("[", lastLinkOpen);
+    if (labelOpen >= 0 && labelOpen < boundary) return Math.max(0, labelOpen);
+  }
+
+  const backtickCount = (prefix.match(/`/g) ?? []).length;
+  if (backtickCount % 2 === 1) {
+    const lastBacktick = prefix.lastIndexOf("`");
+    if (lastBacktick >= 0) return Math.max(0, lastBacktick);
+  }
+
+  return boundary;
+}
+
+function chatScrollMapMarkdownExcerpt(value: string, limit: number) {
+  const text = value.replace(/\s+/g, " ").trim();
+  if (text.length <= limit) return text;
+  const boundary = findSafeMarkdownExcerptBoundary(text, limit - 3);
+  const excerpt = text.slice(0, boundary).trim();
+  if (!excerpt || excerpt.length < Math.floor(limit * 0.6)) return text;
+  return `${excerpt}...`;
+}
+
+function nextAssistantReplyPreview(message: ChatMessage, messages: ChatMessage[]) {
+  const index = messages.findIndex((candidate) => candidate.id === message.id);
+  const nextMessage = index >= 0 ? messages[index + 1] : null;
+  if (
+    !nextMessage
+    || nextMessage.role !== "assistant"
+    || nextMessage.kind !== "message"
+    || nextMessage.supersededAt
+  ) {
+    return "";
+  }
+  return chatScrollMapMarkdownExcerpt(nextMessage.body, CHAT_SCROLL_MAP_PREVIEW_SUMMARY_LIMIT);
+}
+
+function chatScrollMapPreviewParts(message: ChatMessage, messages: ChatMessage[]) {
+  const body = message.body.replace(/\s+/g, " ").trim();
+  const assistantReplyPreview = nextAssistantReplyPreview(message, messages);
+  if (body) {
+    const summarySource = body.length > CHAT_SCROLL_MAP_PREVIEW_TITLE_LIMIT
+      ? body.slice(CHAT_SCROLL_MAP_PREVIEW_TITLE_LIMIT).trim()
+      : "";
+    return {
+      title: chatScrollMapMarkdownExcerpt(body, CHAT_SCROLL_MAP_PREVIEW_TITLE_LIMIT),
+      summary: assistantReplyPreview || chatScrollMapMarkdownExcerpt(summarySource, CHAT_SCROLL_MAP_PREVIEW_SUMMARY_LIMIT),
+    };
+  }
+  return { title: chatScrollMapPreviewText(message), summary: assistantReplyPreview };
+}
+
+function chatScrollMapRoleLabel(message: ChatMessage) {
+  if (message.role === "user") return "You";
+  if (message.role === "assistant") return "Assistant";
+  return "System";
+}
+
+function chatScrollMapVisibleMessages(messages: ChatMessage[]) {
+  const visible = messages.filter((message) =>
+    message.role === "user"
+    && message.kind === "message"
+    && !message.supersededAt
+    && (message.body.trim().length > 0 || message.attachments.length > 0)
+  );
+  if (visible.length <= CHAT_SCROLL_MAP_MAX_MARKERS) return visible;
+  const sampled: ChatMessage[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < CHAT_SCROLL_MAP_MAX_MARKERS; index += 1) {
+    const sourceIndex = Math.round((index / (CHAT_SCROLL_MAP_MAX_MARKERS - 1)) * (visible.length - 1));
+    const message = visible[sourceIndex];
+    if (message && !seen.has(message.id)) {
+      seen.add(message.id);
+      sampled.push(message);
+    }
+  }
+  return sampled;
+}
+
+function ChatScrollMap({
+  messages,
+  onJump,
+}: {
+  messages: ChatMessage[];
+  onJump: (messageId: string) => void;
+}) {
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const [hoveredMessageId, setHoveredMessageId] = useState<string | null>(null);
+  const [previewPosition, setPreviewPosition] = useState<{ left: number; top: number } | null>(null);
+  const [railLeft, setRailLeft] = useState<number | null>(null);
+  const [railVisible, setRailVisible] = useState(true);
+  const mapMessages = useMemo(() => chatScrollMapVisibleMessages(messages), [messages]);
+  const hoveredMessage = hoveredMessageId
+    ? mapMessages.find((message) => message.id === hoveredMessageId) ?? null
+    : null;
+  const hoveredPreview = hoveredMessage ? chatScrollMapPreviewParts(hoveredMessage, messages) : null;
+  useEffect(() => {
+    const rail = railRef.current;
+    const shell = rail?.closest<HTMLElement>("[data-testid='chat-messages-shell']");
+    if (!rail || !shell) return;
+
+    let frame = 0;
+    const updateRailPlacement = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const scrollRegion = shell.closest<HTMLElement>("[data-testid='chat-messages-scroll-region']");
+        const anchorBounds = scrollRegion?.getBoundingClientRect() ?? shell.getBoundingClientRect();
+        const visibleContentBlocks = Array.from(shell.querySelectorAll<HTMLElement>(
+          [
+            "[data-testid='chat-user-message-bubble']",
+            "[data-testid='chat-inline-message-editor']",
+            "[data-testid='chat-assistant-message'] > div",
+          ].join(","),
+        ));
+        const visibleContentLeft = visibleContentBlocks.reduce((left, element) => {
+          const bounds = element.getBoundingClientRect();
+          if (bounds.bottom <= 0 || bounds.top >= window.innerHeight || bounds.width <= 0) return left;
+          return Math.min(left, bounds.left);
+        }, Number.POSITIVE_INFINITY);
+        const maxLeft = Math.max(
+          CHAT_SCROLL_MAP_PREVIEW_VIEWPORT_MARGIN_PX,
+          window.innerWidth - CHAT_SCROLL_MAP_RAIL_WIDTH_PX - CHAT_SCROLL_MAP_PREVIEW_VIEWPORT_MARGIN_PX,
+        );
+        const minLeft = Math.max(CHAT_SCROLL_MAP_PREVIEW_VIEWPORT_MARGIN_PX, anchorBounds.left);
+        const anchorLeft = anchorBounds.left + CHAT_SCROLL_MAP_RAIL_LEFT_OFFSET_PX;
+        const nextLeft = Math.round(Math.min(Math.max(anchorLeft, minLeft), maxLeft));
+        const hasContentClearance = !Number.isFinite(visibleContentLeft)
+          || nextLeft + CHAT_SCROLL_MAP_RAIL_WIDTH_PX + CHAT_SCROLL_MAP_CONTENT_SAFE_GAP_PX <= visibleContentLeft;
+        setRailVisible((current) => current === hasContentClearance ? current : hasContentClearance);
+        if (!hasContentClearance) {
+          setHoveredMessageId(null);
+          setPreviewPosition(null);
+        }
+        setRailLeft((current) => current === nextLeft ? current : nextLeft);
+      });
+    };
+
+    updateRailPlacement();
+    const scrollRegion = shell.closest<HTMLElement>("[data-testid='chat-messages-scroll-region']");
+    window.addEventListener("resize", updateRailPlacement);
+    scrollRegion?.addEventListener("scroll", updateRailPlacement, { passive: true });
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateRailPlacement);
+    resizeObserver?.observe(shell);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      window.removeEventListener("resize", updateRailPlacement);
+      scrollRegion?.removeEventListener("scroll", updateRailPlacement);
+      resizeObserver?.disconnect();
+    };
+  }, [mapMessages]);
+  const updatePreviewPosition = useCallback((target: HTMLElement) => {
+    const bounds = target.getBoundingClientRect();
+    setPreviewPosition({
+      left: Math.min(
+        bounds.right + CHAT_SCROLL_MAP_RAIL_GAP_PX,
+        Math.max(
+          CHAT_SCROLL_MAP_PREVIEW_VIEWPORT_MARGIN_PX,
+          window.innerWidth - CHAT_SCROLL_MAP_PREVIEW_WIDTH_PX - CHAT_SCROLL_MAP_PREVIEW_VIEWPORT_MARGIN_PX,
+        ),
+      ),
+      top: Math.min(Math.max(bounds.top + bounds.height / 2, 80), window.innerHeight - 80),
+    });
+  }, []);
+  const showPreview = Boolean(railVisible && hoveredMessage && hoveredPreview && previewPosition);
+  if (mapMessages.length === 0) return null;
+  return (
+    <>
+      <div
+        ref={railRef}
+        data-testid="chat-scroll-map"
+        aria-label="Conversation message map"
+        className={cn(
+          "pointer-events-none fixed top-1/2 z-20 hidden w-4 -translate-y-1/2 flex-col items-start gap-0.5 md:flex",
+          (railLeft === null || !railVisible) && "invisible",
+        )}
+        style={{ left: railLeft ?? 0 }}
+      >
+          {mapMessages.map((message) => (
+            <button
+              key={message.id}
+              type="button"
+              data-testid={`chat-scroll-map-marker-${message.id}`}
+              aria-label={`Jump to ${chatScrollMapRoleLabel(message)} message: ${chatScrollMapPreviewText(message)}`}
+              className={cn(
+                "pointer-events-auto relative z-10 h-2.5 w-4 rounded-[var(--radius-xs)] border border-transparent bg-transparent px-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                "before:absolute before:right-0 before:top-1/2 before:h-0.5 before:w-2.5 before:-translate-y-1/2 before:rounded-full before:bg-[color:color-mix(in_oklab,var(--muted-foreground)_36%,transparent)] before:transition-all",
+                "hover:before:w-4 hover:before:bg-[color:var(--foreground)]",
+              )}
+              onMouseEnter={(event) => {
+                setHoveredMessageId(message.id);
+                updatePreviewPosition(event.currentTarget);
+              }}
+              onFocus={(event) => {
+                setHoveredMessageId(message.id);
+                updatePreviewPosition(event.currentTarget);
+              }}
+              onMouseLeave={() => {
+                setHoveredMessageId((current) => current === message.id ? null : current);
+                setPreviewPosition(null);
+              }}
+              onBlur={() => {
+                setHoveredMessageId((current) => current === message.id ? null : current);
+                setPreviewPosition(null);
+              }}
+              onClick={() => onJump(message.id)}
+            />
+          ))}
+      </div>
+      {showPreview ? createPortal(
+        <div
+          data-testid="chat-scroll-map-preview"
+          className="pointer-events-none fixed z-50 w-[40rem] max-w-[calc(100vw-2rem)] -translate-y-1/2 rounded-[18px] border border-white/10 bg-[rgba(42,42,42,0.94)] px-4 py-3.5 text-left shadow-[0_24px_70px_-34px_rgb(0_0_0/0.88)] backdrop-blur-xl"
+          style={{ left: previewPosition!.left, top: previewPosition!.top }}
+        >
+          <MarkdownBody className="line-clamp-1 text-[15px] font-semibold leading-6 text-white [&_*]:text-current [&_a]:pointer-events-none [&_a]:align-baseline [&_code]:bg-white/10 [&_code]:text-white/92 [&_p]:inline">
+            {hoveredPreview?.title ?? ""}
+          </MarkdownBody>
+          {hoveredPreview?.summary ? (
+            <MarkdownBody className="mt-1.5 line-clamp-3 text-[15px] leading-6 text-white/48 [&_*]:text-current [&_a]:pointer-events-none [&_a]:align-baseline [&_code]:bg-white/10 [&_code]:text-white/70 [&_p]:inline">
+              {hoveredPreview.summary}
+            </MarkdownBody>
+          ) : null}
+        </div>,
+        document.body,
+      ) : null}
+    </>
+  );
+}
 function ChatWorkspace() { const { conversationId } = useParams<{ conversationId?: string }>(); const location = useLocation(); const navigate = useNavigate(); const [searchParams] = useSearchParams(); const queryClient = useQueryClient(); const { selectedOrganization, selectedOrganizationId } = useOrganization(); const { t } = useI18n(); const { setBreadcrumbs } = useBreadcrumbs(); const { pushToast } = useToast(); const { confirm } = useDialog();
   const {
     abortChatStream,
@@ -130,7 +472,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     scopeKey: draftStorageScopeKey,
     value: readChatDraft(draftStorageOrgId, draftStorageConversationId), })); const draft = draftState.scopeKey === draftStorageScopeKey ? draftState.value : ""; const setDraft = useCallback((nextDraft: string) => { setDraftState((current) => ({ ...current, value: nextDraft })); }, []); const [, refreshPendingFiles] = useState(0); const pendingFiles = readChatPendingAttachmentsForScope(draftStorageScopeKey);
   const setPendingFilesForCurrentScope = useCallback((updater: (current: File[]) => File[]) => { updateChatPendingAttachmentsForScope(draftStorageScopeKey, updater); refreshPendingFiles((version) => version + 1); }, [draftStorageScopeKey]); const clearPendingFilesForCurrentScope = useCallback(() => { setPendingFilesForCurrentScope(() => []); }, [setPendingFilesForCurrentScope]); const [newConversationSendInFlight, setNewConversationSendInFlight] = useState(false); const [openProcessMessageIds, setOpenProcessMessageIds] = useState<Record<string, true>>({}); const [loadingTranscriptMessageIds, setLoadingTranscriptMessageIds] = useState<Record<string, true>>({}); const [loadedTranscriptsByMessageId, setLoadedTranscriptsByMessageId] = useState<Record<string, TranscriptEntry[]>>({}); const [draftPreferredAgentId, setDraftPreferredAgentId] = useState<string>(NO_CHAT_AGENT_ID); const [draftProjectId, setDraftProjectId] = useState<string>(NO_PROJECT_ID);
-  const [pendingProjectContextOverride, setPendingProjectContextOverride] = useState<{ chatId: string; projectId: string | null; } | null>(null); const [draftPlanMode, setDraftPlanMode] = useState(false); const [pendingPlanModeOverride, setPendingPlanModeOverride] = useState<boolean | null>(null); const [decisionNotesByMessageId, setDecisionNotesByMessageId] = useState<Record<string, string>>({}); const [issueProposalOverridesByMessageId, setIssueProposalOverridesByMessageId] = useState<Record<string, Record<string, unknown>>>({}); const [plusMenuOpen, setPlusMenuOpen] = useState(false); const [agentMenuOpen, setAgentMenuOpen] = useState(false); const [projectMenuOpen, setProjectMenuOpen] = useState(false); const [skillMenuOpen, setSkillMenuOpen] = useState(false); const [skillSearchQuery, setSkillSearchQuery] = useState(""); const [libraryFileMentionQuery, setLibraryFileMentionQuery] = useState<string | null>(null); const [composerMenuPosition, setComposerMenuPosition] = useState<CSSProperties | null>(null); const [inlineEditUserMessageId, setInlineEditUserMessageId] = useState<string | null>(null); const [inlineEditDraft, setInlineEditDraft] = useState(""); const [editingQueuedItem, setEditingQueuedItem] = useState<{ itemId: string; value: string; version: number } | null>(null); const [branchPreview, setBranchPreview] = useState<ChatBranchPreview | null>(null); const [expandedEmptyStatePrompt, setExpandedEmptyStatePrompt] = useState<EmptyStatePromptLabel | null>(null); const [emptyStatePromptPanelEntered, setEmptyStatePromptPanelEntered] = useState(false); const [emptyStateActiveTab, setEmptyStateActiveTab] = useState<"recent" | "use-cases">("recent"); const [recentProjectConversationLimit, setRecentProjectConversationLimit] = useState(RECENT_PROJECT_CONVERSATION_INITIAL_LIMIT); const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreviewState | null>(null); const [recentAskUserAnswerMessageId, setRecentAskUserAnswerMessageId] = useState<string | null>(null); const fileInputRef = useRef<HTMLInputElement>(null); const composerSurfaceRef = useRef<HTMLDivElement>(null); const composerEditorRef = useRef<MarkdownEditorRef>(null); const inlineEditSurfaceRef = useRef<HTMLDivElement>(null); const inlineEditEditorRef = useRef<MarkdownEditorRef>(null); const composerContextMenuRef = useRef<HTMLDivElement>(null); const composerEditorScrollRef = useScrollbarActivityRef(); const skillSearchInputRef = useRef<HTMLInputElement>(null); const stopRequestedChatIdsRef = useRef<Set<string>>(new Set()); const autoDequeuingChatIdsRef = useRef<Set<string>>(new Set()); const newConversationSendLockRef = useRef(false); const chatSendLocksRef = useRef<Record<string, true>>({}); const lastAppliedPrefillRef = useRef<string | null>(null); const lastAppliedAgentPrefillRef = useRef<string | null>(null); const lastAppliedProjectPrefillRef = useRef<string | null>(null); const draftProjectScopeKeyRef = useRef<string | null>(null); const draftProjectDefaultKeyRef = useRef<string | null>(null); const draftProjectManuallySelectedRef = useRef(false); const chatMessagesScrollElementRef = useRef<HTMLDivElement | null>(null); const initialScrolledConversationRef = useRef<string | null>(null); const { isMobile } = useSidebar(); const chatMessagesActivityRef = useScrollbarActivityRef(); const chatMessagesScrollRef = useCallback((element: HTMLDivElement | null) => { chatMessagesScrollElementRef.current = element; chatMessagesActivityRef(element); }, [chatMessagesActivityRef]); const pendingPrefill = searchParams.get("prefill") ?? ""; const pendingAgentPrefill = searchParams.get("agentId")?.trim() ?? ""; const pendingProjectPrefill = searchParams.get("projectId")?.trim() ?? ""; const pendingIssueId = searchParams.get("issueId")?.trim() ?? ""; const relativePath = toOrganizationRelativePath(location.pathname); const chatRouteBase = relativePath.startsWith("/messenger/chat") ? "/messenger/chat" : "/chat"; const openLocalFile = useCallback((targetPath: string) => { const desktopShell = readDesktopShell();
+  const [pendingProjectContextOverride, setPendingProjectContextOverride] = useState<{ chatId: string; projectId: string | null; } | null>(null); const [draftPlanMode, setDraftPlanMode] = useState(false); const [pendingPlanModeOverride, setPendingPlanModeOverride] = useState<boolean | null>(null); const [decisionNotesByMessageId, setDecisionNotesByMessageId] = useState<Record<string, string>>({}); const [issueProposalOverridesByMessageId, setIssueProposalOverridesByMessageId] = useState<Record<string, Record<string, unknown>>>({}); const [plusMenuOpen, setPlusMenuOpen] = useState(false); const [agentMenuOpen, setAgentMenuOpen] = useState(false); const [projectMenuOpen, setProjectMenuOpen] = useState(false); const [skillMenuOpen, setSkillMenuOpen] = useState(false); const [skillSearchQuery, setSkillSearchQuery] = useState(""); const [libraryFileMentionQuery, setLibraryFileMentionQuery] = useState<string | null>(null); const [composerMenuPosition, setComposerMenuPosition] = useState<CSSProperties | null>(null); const [inlineEditUserMessageId, setInlineEditUserMessageId] = useState<string | null>(null); const [inlineEditDraft, setInlineEditDraft] = useState(""); const [editingQueuedItem, setEditingQueuedItem] = useState<{ itemId: string; value: string; version: number } | null>(null); const [branchPreview, setBranchPreview] = useState<ChatBranchPreview | null>(null); const [expandedEmptyStatePrompt, setExpandedEmptyStatePrompt] = useState<EmptyStatePromptLabel | null>(null); const [emptyStatePromptPanelEntered, setEmptyStatePromptPanelEntered] = useState(false); const [emptyStateActiveTab, setEmptyStateActiveTab] = useState<"recent" | "use-cases">("recent"); const [recentProjectConversationLimit, setRecentProjectConversationLimit] = useState(RECENT_PROJECT_CONVERSATION_INITIAL_LIMIT); const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreviewState | null>(null); const [sidePanelTarget, setSidePanelTarget] = useState<ChatSidePanelTarget | null>(null); const [recentAskUserAnswerMessageId, setRecentAskUserAnswerMessageId] = useState<string | null>(null); const [renamingConversationId, setRenamingConversationId] = useState<string | null>(null); const [renameDraft, setRenameDraft] = useState(""); const [generatingChatTitleIds, setGeneratingChatTitleIds] = useState<Set<string>>(() => new Set()); const fileInputRef = useRef<HTMLInputElement>(null); const composerSurfaceRef = useRef<HTMLDivElement>(null); const composerEditorRef = useRef<MarkdownEditorRef>(null); const inlineEditSurfaceRef = useRef<HTMLDivElement>(null); const inlineEditEditorRef = useRef<MarkdownEditorRef>(null); const composerContextMenuRef = useRef<HTMLDivElement>(null); const composerEditorScrollRef = useScrollbarActivityRef(); const skillSearchInputRef = useRef<HTMLInputElement>(null); const stopRequestedChatIdsRef = useRef<Set<string>>(new Set()); const autoDequeuingChatIdsRef = useRef<Set<string>>(new Set()); const manuallyMarkedUnreadKeyRef = useRef<string | null>(null); const newConversationSendLockRef = useRef(false); const chatSendLocksRef = useRef<Record<string, true>>({}); const lastAppliedPrefillRef = useRef<string | null>(null); const lastAppliedAgentPrefillRef = useRef<string | null>(null); const lastAppliedProjectPrefillRef = useRef<string | null>(null); const draftProjectScopeKeyRef = useRef<string | null>(null); const draftProjectDefaultKeyRef = useRef<string | null>(null); const draftProjectManuallySelectedRef = useRef(false); const chatMessagesScrollElementRef = useRef<HTMLDivElement | null>(null); const initialScrolledConversationRef = useRef<string | null>(null); const { isMobile } = useSidebar(); const chatMessagesActivityRef = useScrollbarActivityRef(); const chatMessagesScrollRef = useCallback((element: HTMLDivElement | null) => { chatMessagesScrollElementRef.current = element; chatMessagesActivityRef(element); }, [chatMessagesActivityRef]); const pendingPrefill = searchParams.get("prefill") ?? ""; const pendingAgentPrefill = searchParams.get("agentId")?.trim() ?? ""; const pendingProjectPrefill = searchParams.get("projectId")?.trim() ?? ""; const pendingIssueId = searchParams.get("issueId")?.trim() ?? ""; const pendingTargetMessageId = (searchParams.get("messageId") ?? searchParams.get("targetMessageId") ?? "").trim(); const relativePath = toOrganizationRelativePath(location.pathname); const chatRouteBase = relativePath.startsWith("/messenger/chat") ? "/messenger/chat" : "/chat"; const chatRootPath = chatRouteBase; const chatConversationPath = useCallback((id: string) => `${chatRouteBase}/${id}`, [chatRouteBase]); const openLocalFile = useCallback((targetPath: string) => { const desktopShell = readDesktopShell();
     if (!desktopShell) {
       pushToast({
         title: "Open from Desktop",
@@ -140,7 +482,10 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
       pushToast({
         title: "Failed to open file",
         body: error instanceof Error ? error.message : `Could not open ${targetPath}.`, tone: "error", }); }); }, [pushToast]);
-  const handleChatMarkdownLinkClick = useCallback<MarkdownLinkClickHandler>(({ event, href }) => { if (!shouldHandlePlainChatLinkClick(event)) return; const targetPath = resolveLocalFileTarget(href); if (!targetPath) return; event.preventDefault(); event.stopPropagation(); openLocalFile(targetPath); return true; }, [openLocalFile]); const chatRootPath = chatRouteBase; const chatConversationPath = useCallback((id: string) => `${chatRouteBase}/${id}`, [chatRouteBase]); const composerContextMenuOpen = projectMenuOpen || agentMenuOpen || skillMenuOpen;
+  const handleChatMarkdownLinkClick = useCallback<MarkdownLinkClickHandler>(({ event, href, label }) => { if (!shouldHandlePlainChatLinkClick(event)) return; const sidePanelTarget = chatSidePanelTargetFromHref(href, label); if (sidePanelTarget) { event.preventDefault(); event.stopPropagation(); setSidePanelTarget(sidePanelTarget); return true; } const chatMessageTarget = chatMessageJumpTargetFromHref(href); if (chatMessageTarget) { event.preventDefault(); event.stopPropagation(); navigate({
+        pathname: chatConversationPath(chatMessageTarget.conversationId),
+        search: `?messageId=${encodeURIComponent(chatMessageTarget.messageId)}`,
+      }); return true; } const targetPath = resolveLocalFileTarget(href); if (!targetPath) return; event.preventDefault(); event.stopPropagation(); openLocalFile(targetPath); return true; }, [chatConversationPath, navigate, openLocalFile]); const composerContextMenuOpen = projectMenuOpen || agentMenuOpen || skillMenuOpen;
   useEffect(() => { activeDraftScopeRef.current = draftStorageScopeKey; }, [draftStorageScopeKey]); const closeComposerContextMenus = useCallback(() => { setProjectMenuOpen(false); setAgentMenuOpen(false); setSkillMenuOpen(false); setSkillSearchQuery(""); }, []); const openComposerContextMenu = useCallback((kind: "project" | "agent" | "skill") => { const anchor = composerSurfaceRef.current;
     if (anchor) {
       setComposerMenuPosition(composerMenuPositionForAnchor(anchor)); } setProjectMenuOpen(kind === "project"); setAgentMenuOpen(kind === "agent"); setSkillMenuOpen(kind === "skill");
@@ -164,10 +509,10 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     navigate( {
         pathname: conversationId ? chatConversationPath(conversationId) : chatRootPath,
         search: nextSearch.toString() ? `?${nextSearch.toString()}` : "", }, { replace: true }, ); }, [chatConversationPath, chatRootPath, conversationId, draft, navigate, pendingPrefill, searchParams]); const conversationsQuery = useQuery({
-    queryKey: queryKeys.chats.list(selectedOrganizationId ?? "__none__", "active"),
-    queryFn: () => chatsApi.list(selectedOrganizationId!, "active"), enabled: !!selectedOrganizationId && isMobile, }); const mentionConversationsQuery = useQuery({
-    queryKey: queryKeys.chats.list(selectedOrganizationId ?? "__none__", "active"),
-    queryFn: () => chatsApi.list(selectedOrganizationId!, "active"), enabled: !!selectedOrganizationId, }); const conversationQuery = useQuery({
+    queryKey: queryKeys.chats.listPreview(selectedOrganizationId ?? "__none__", "active", CHAT_LIST_PREVIEW_LIMIT),
+    queryFn: () => chatsApi.list(selectedOrganizationId!, "active", { limit: CHAT_LIST_PREVIEW_LIMIT }), enabled: !!selectedOrganizationId && isMobile, }); const mentionConversationsQuery = useQuery({
+    queryKey: queryKeys.chats.listPreview(selectedOrganizationId ?? "__none__", "active", CHAT_LIST_PREVIEW_LIMIT),
+    queryFn: () => chatsApi.list(selectedOrganizationId!, "active", { limit: CHAT_LIST_PREVIEW_LIMIT }), enabled: !!selectedOrganizationId, }); const conversationQuery = useQuery({
     queryKey: queryKeys.chats.detail(selectedOrganizationId ?? "__none__", conversationId ?? "__none__"),
     queryFn: () => chatsApi.get(conversationId!), enabled: !!selectedOrganizationId && !!conversationId, }); const activeConversationFromList = conversationsQuery.data?.find((conversation) => conversation.id === conversationId) ?? null; const activeConversationBelongsToSelectedOrganization =
     conversationQuery.data
@@ -193,9 +538,18 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     queryFn: () => authApi.getSession(),
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+  const intelligenceProfilesQuery = useQuery({
+    queryKey: queryKeys.organizations.intelligenceProfiles(selectedOrganizationId ?? "__none__"),
+    queryFn: () => organizationsApi.listIntelligenceProfiles(selectedOrganizationId!),
+    enabled: !!selectedOrganizationId,
+  });
+  const canRegenerateChatTitles = useMemo(() => {
+    const profiles = intelligenceProfilesQuery.data ?? [];
+    return profiles.some((profile) => profile?.purpose === "lightweight" && profile.status === "configured");
+  }, [intelligenceProfilesQuery.data]);
   const { data: issues, error: issuesError } = useQuery({
-    queryKey: queryKeys.issues.list(selectedOrganizationId ?? "__none__"),
-    queryFn: () => issuesApi.list(selectedOrganizationId!), enabled: !!selectedOrganizationId, }); const { data: libraryDocuments } = useQuery({
+    queryKey: queryKeys.issues.listPreview(selectedOrganizationId ?? "__none__", CHAT_ISSUE_MENTION_LIMIT),
+    queryFn: () => issuesApi.list(selectedOrganizationId!, { limit: CHAT_ISSUE_MENTION_LIMIT }), enabled: !!selectedOrganizationId, }); const { data: libraryDocuments } = useQuery({
     queryKey: queryKeys.organizations.libraryDocuments(selectedOrganizationId ?? "__none__"),
     queryFn: () => organizationsApi.listLibraryDocuments(selectedOrganizationId!), enabled: !!selectedOrganizationId, });
   const normalizedLibraryFileMentionQuery = libraryFileMentionQuery?.trim() ?? "";
@@ -241,7 +595,13 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     searchParams,
     selectedOrganizationId, visibleProjects, draftPreferredAgentId, ]); const selectedConversation = activeConversationBelongsToSelectedOrganization
     ? conversationQuery.data ?? activeConversationFromList
-    : null; const selectedConversationGenerating = Boolean(selectedConversation && (streamDrafts[selectedConversation.id] || sendInFlightByChatId[selectedConversation.id])); const draftIssueContext = !selectedConversation ? resolveDraftIssueContext(issues, pendingIssueId) : null; const draftIssueContextId = !selectedConversation && pendingIssueId ? draftIssueContext?.id ?? pendingIssueId : null; const activeAgentId = selectedConversation?.preferredAgentId ?? draftPreferredAgentId; const selectedConversationProjectId = projectContextId(selectedConversation);
+    : null; const customGroupsQuery = useQuery({
+    queryKey: queryKeys.messenger.customGroups(selectedOrganizationId ?? "__none__"),
+    queryFn: () => messengerApi.listCustomGroups(selectedOrganizationId!),
+    enabled: !!selectedOrganizationId && !!selectedConversation,
+  }); const customGroups = customGroupsQuery.data?.groups ?? []; const selectedConversationThreadKey = selectedConversation ? `chat:${selectedConversation.id}` : null; const selectedConversationCustomGroupId = selectedConversationThreadKey
+    ? customGroups.find((group) => group.entries.some((entry) => entry.threadKey === selectedConversationThreadKey))?.id ?? null
+    : null; const selectedConversationGenerating = Boolean(selectedConversation && (streamDrafts[selectedConversation.id] || sendInFlightByChatId[selectedConversation.id])); const selectedConversationTitleGenerating = Boolean(selectedConversation && generatingChatTitleIds.has(selectedConversation.id)); const draftIssueContext = !selectedConversation ? resolveDraftIssueContext(issues, pendingIssueId) : null; const draftIssueContextId = !selectedConversation && pendingIssueId ? draftIssueContext?.id ?? pendingIssueId : null; const activeAgentId = selectedConversation?.preferredAgentId ?? draftPreferredAgentId; const selectedConversationProjectId = projectContextId(selectedConversation);
   const pendingSelectedConversationProjectId = selectedConversation && pendingProjectContextOverride?.chatId === selectedConversation.id ? pendingProjectContextOverride.projectId : undefined; const activeProjectId = selectedConversation ? (pendingSelectedConversationProjectId ?? selectedConversationProjectId ?? NO_PROJECT_ID) : draftProjectId; const activePlanMode = pendingPlanModeOverride ?? selectedConversation?.planMode ?? draftPlanMode; const activeSkillAgentId = activeAgentId === NO_CHAT_AGENT_ID ? null : activeAgentId; const activeSkillAgent = activeSkillAgentId ? (agents ?? []).find((agent) => agent.id === activeSkillAgentId) ?? null : null; const draftProjectScopeKey = `${selectedOrganizationId ?? "__none__"}:${conversationId ?? "new"}:${pendingIssueId || "__no_issue__"}`; const draftIssueProjectKey = draftIssueContext?.projectId ?? "__no_issue_project__"; const draftProjectDefaultKey = selectedConversation ? null : `${draftProjectScopeKey}:${activeSkillAgentId ?? "__no_agent__"}:${draftIssueProjectKey}`;
   const {
     data: organizationSkills,
@@ -384,33 +744,84 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
         return rest; } return { ...current, [messageId]: value }; }); }, []); const clearDecisionNoteForMessage = useCallback((messageId: string) => {
     setDecisionNotesByMessageId((current) => { if (!(messageId in current)) return current; const { [messageId]: _removed, ...rest } = current; return rest; }); }, []); const setIssueProposalOverrideForMessage = useCallback((messageId: string, nextProposal: Record<string, unknown>) => {
     setIssueProposalOverridesByMessageId((current) => ({ ...current, [messageId]: nextProposal }));
-  }, []); const updateConversationMutation = useMutation({
+  }, []); const refreshActiveChatActions = useCallback(async (chatId?: string) => {
+    if (!selectedOrganizationId) return;
+    await Promise.all([
+      invalidateMessengerThreadSummaryQueries(queryClient, selectedOrganizationId),
+      queryClient.invalidateQueries({ queryKey: queryKeys.chats.list(selectedOrganizationId, "all") }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.chats.list(selectedOrganizationId, "active") }),
+    ]);
+    if (chatId) {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.chats.detail(selectedOrganizationId, chatId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.chats.messages(selectedOrganizationId, chatId) }),
+      ]);
+    }
+  }, [queryClient, selectedOrganizationId]); const updateConversationMutation = useMutation({
     mutationFn: ({ chatId, data }: { chatId: string; data: Parameters<typeof chatsApi.update>[1] }) =>
       chatsApi.update(chatId, data),
     onSuccess: async (conversation) => {
       if (conversation.status === "archived" && conversation.id === selectedConversation?.id) {
-        navigate(chatRootPath); } upsertConversation(conversation); upsertMessengerThreadSummary(conversation);
-      await refreshChat(conversation.id); },
+        navigate(chatRootPath); }
+      if (conversation.status === "archived" && selectedOrganizationId) {
+        archiveMessengerChatInCache(queryClient, selectedOrganizationId, conversation.id);
+      } else {
+        upsertConversation(conversation); upsertMessengerThreadSummary(conversation);
+      }
+      await refreshActiveChatActions(conversation.id); },
     onError: (error) => {
       pushToast({
         title: "Failed to update conversation",
         body: error instanceof Error ? error.message : "Try again.",
+        tone: "error", }); }, }); const renameConversationMutation = useMutation({
+    mutationFn: ({ chatId, title }: { chatId: string; title: string }) =>
+      chatsApi.update(chatId, { title }),
+    onMutate: async ({ chatId, title }) => {
+      if (!selectedOrganizationId) return;
+      await cancelMessengerChatRenameQueries(queryClient, selectedOrganizationId);
+      renameMessengerChatInCache(queryClient, selectedOrganizationId, chatId, title);
+    },
+    onSuccess: async (conversation) => {
+      if (selectedOrganizationId) {
+        renameMessengerChatInCache(queryClient, selectedOrganizationId, conversation.id, conversation.title);
+      }
+      setRenamingConversationId((current) => (current === conversation.id ? null : current));
+      await refreshActiveChatActions(conversation.id); },
+    onError: async (error, variables) => {
+      setRenamingConversationId(null);
+      await refreshActiveChatActions(variables.chatId);
+      pushToast({
+        title: "Failed to rename conversation",
+        body: error instanceof Error ? error.message : "Try again.",
         tone: "error", }); }, }); const updateConversationUserStateMutation = useMutation({
-    mutationFn: ({ chatId, pinned }: { chatId: string; pinned: boolean }) =>
-      chatsApi.updateUserState(chatId, { pinned }),
+    mutationFn: ({ chatId, pinned, unread }: { chatId: string; pinned?: boolean; unread?: boolean }) =>
+      chatsApi.updateUserState(chatId, { pinned, unread }),
     onSuccess: async (conversation) => {
       upsertConversation(conversation); upsertMessengerThreadSummary(conversation);
-      await refreshChat(conversation.id); },
+      await refreshActiveChatActions(conversation.id); },
+    onMutate: ({ chatId, pinned }) => {
+      if (typeof pinned === "boolean" && selectedOrganizationId) {
+        markMessengerChatPinnedInCache(queryClient, selectedOrganizationId, chatId, pinned);
+      }
+    },
     onError: (error) => {
       pushToast({
         title: "Failed to update conversation",
         body: error instanceof Error ? error.message : "Try again.",
         tone: "error", }); }, }); const deleteConversationMutation = useMutation({
-    mutationFn: (chatId: string) => chatsApi.remove(chatId),
+    mutationFn: async ({ chatId, cancelActive }: { chatId: string; cancelActive?: boolean }) => {
+      if (cancelActive) {
+        abortChatStream(chatId);
+        await chatsApi.stopMessageStream(chatId).catch(() => undefined);
+        setStreamDraftForChat(chatId, null);
+        setChatSendInFlight(chatId, false);
+      }
+      return chatsApi.remove(chatId, cancelActive ? { cancelActive: true } : {});
+    },
     onSuccess: async (conversation) => {
       if (conversation.id === selectedConversation?.id) {
         navigate(chatRootPath); }
-      await refreshChat(conversation.id); },
+      await refreshActiveChatActions(conversation.id); },
     onError: (error) => {
       pushToast({
         title: "Failed to delete conversation",
@@ -422,7 +833,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
       upsertConversation(conversation);
       upsertMessengerThreadSummary(conversation);
       await Promise.all([
-        refreshChat(conversation.id),
+        refreshActiveChatActions(conversation.id),
         queryClient.invalidateQueries({ queryKey: queryKeys.messenger.customGroups(conversation.orgId) }),
       ]);
       navigate(chatConversationPath(conversation.id));
@@ -433,6 +844,71 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
         body: error instanceof Error ? error.message : "Try again after the current reply finishes.",
         tone: "error",
       });
+    },
+  }); const regenerateTitleMutation = useMutation({
+    mutationFn: (chatId: string) => chatsApi.regenerateTitle(chatId),
+    onMutate: (chatId) => {
+      setGeneratingChatTitleIds((current) => {
+        const next = new Set(current);
+        next.add(chatId);
+        return next;
+      });
+    },
+    onSuccess: async (conversation) => {
+      if (selectedOrganizationId) {
+        renameMessengerChatInCache(queryClient, selectedOrganizationId, conversation.id, conversation.title);
+      }
+      upsertConversation(conversation);
+      upsertMessengerThreadSummary(conversation);
+      await refreshActiveChatActions(conversation.id);
+    },
+    onError: (error) => {
+      pushToast({
+        title: "Could not regenerate title",
+        body: error instanceof Error ? error.message : "Try again.",
+        tone: "error",
+      });
+    },
+    onSettled: (_data, _error, chatId) => {
+      setGeneratingChatTitleIds((current) => {
+        const next = new Set(current);
+        next.delete(chatId);
+        return next;
+      });
+    },
+  }); const assignCustomGroupEntryMutation = useMutation({
+    mutationFn: ({ groupId, threadKey }: { groupId: string; threadKey: string }) => {
+      if (!selectedOrganizationId) throw new Error("Organization is required to move chat");
+      return messengerApi.assignCustomGroupEntry(selectedOrganizationId, groupId, threadKey);
+    },
+    onSuccess: async () => {
+      if (selectedOrganizationId) {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.messenger.customGroups(selectedOrganizationId) });
+      }
+    },
+  }); const removeCustomGroupEntryMutation = useMutation({
+    mutationFn: (threadKey: string) => {
+      if (!selectedOrganizationId) throw new Error("Organization is required to move chat");
+      return messengerApi.removeCustomGroupEntry(selectedOrganizationId, threadKey);
+    },
+    onSuccess: async () => {
+      if (selectedOrganizationId) {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.messenger.customGroups(selectedOrganizationId) });
+      }
+    },
+  }); const createCustomGroupForChatMutation = useMutation({
+    mutationFn: ({ conversation, threadKey }: { conversation: ChatConversation; threadKey: string }) => {
+      if (!selectedOrganizationId) throw new Error("Organization is required to create a group");
+      return messengerApi.createCustomGroupWithEntries(selectedOrganizationId, {
+        name: conversationDisplayTitle(conversation),
+        icon: "folder",
+        threadKeys: [threadKey],
+      });
+    },
+    onSuccess: async () => {
+      if (selectedOrganizationId) {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.messenger.customGroups(selectedOrganizationId) });
+      }
     },
   }); const updateProjectContextMutation = useMutation({
     mutationFn: ({ chatId, projectId }: { chatId: string; projectId: string | null; previousProjectId?: string | null;
@@ -518,6 +994,16 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
         body: error instanceof Error ? error.message : "Try again.",
         tone: "error", }); }, }); const stopStreaming = useCallback((chatId: string) => { stopRequestedChatIdsRef.current.add(chatId);
     void chatsApi.stopMessageStream(chatId).then(() => {
+      if (selectedOrganizationId) {
+        queryClient.setQueryData(
+          queryKeys.chats.queue(selectedOrganizationId, chatId),
+          (current: Awaited<ReturnType<typeof chatsApi.listQueue>> | undefined) => ({
+            activeGenerationId: null,
+            items: current?.items ?? [],
+          }),
+        );
+        void queryClient.invalidateQueries({ queryKey: queryKeys.chats.queue(selectedOrganizationId, chatId) });
+      }
       pushToast({
         title: "Response stopped",
         body: "Rudder interrupted the current reply.",
@@ -526,7 +1012,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     }).catch((error) => {
       pushToast({
         title: "Failed to stop streaming",
-        body: error instanceof Error ? error.message : "Try again.", tone: "error", }); }); abortChatStream(chatId); setStreamDraftForChat(chatId, (current) => (current ? { ...current, state: "stopped" } : current)); }, [abortChatStream, pushToast, setStreamDraftForChat]); const readComposerDraft = useCallback(
+        body: error instanceof Error ? error.message : "Try again.", tone: "error", }); }); abortChatStream(chatId); setStreamDraftForChat(chatId, (current) => (current ? { ...current, state: "stopped" } : current)); }, [abortChatStream, pushToast, queryClient, selectedOrganizationId, setStreamDraftForChat]); const readComposerDraft = useCallback(
     () => composerEditorRef.current?.getMarkdown?.() ?? draft,
     [draft],
   );
@@ -535,6 +1021,10 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     bodyOverride?: string,
     options?: { files?: File[]; clearComposerOnSuccess?: boolean },
   ) => {
+    if (isExternalBoundConversation(conversation)) {
+      pushToast({ title: "Fork this Feishu chat to continue in Rudder", tone: "error" });
+      return false;
+    }
     if (!selectedOrganizationId) { pushToast({ title: "Select a organization first", tone: "error" });
       return false; } const body = (bodyOverride ?? readComposerDraft()).trim();
     if (!body) { pushToast({ title: "Message cannot be empty", tone: "error" });
@@ -586,6 +1076,10 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     try {
       if (!conversation && conversationId) { conversation = await chatsApi.get(conversationId); upsertConversation(conversation);
         upsertMessengerThreadSummary(conversation); }
+      if (isExternalBoundConversation(conversation)) {
+        pushToast({ title: "Fork this Feishu chat to continue in Rudder", tone: "error" });
+        return;
+      }
       if (!conversation) { if (!acquireNewConversationSendLock()) return; newConversationLockAcquired = true; const selectedDraftAgentId = draftPreferredAgentId === NO_CHAT_AGENT_ID ? null : draftPreferredAgentId;
         if (!selectedDraftAgentId) {
           pushToast({
@@ -710,7 +1204,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
         setChatSendInFlight(activeChatId, false); }
       if (newConversationLockAcquired) { releaseNewConversationSendLock(); } } }; const conversations = useMemo(() => { const items = conversationsQuery.data ?? [];
     return [...items].sort((a, b) => { if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1; return new Date(b.lastMessageAt ?? b.updatedAt).getTime() - new Date(a.lastMessageAt ?? a.updatedAt).getTime(); }); }, [conversationsQuery.data]); const rawMessages = messagesQuery.data ?? []; const latestIncomingMessageId = useMemo(() => { const messages = [...rawMessages] .filter(isUserVisibleIncomingChatMessage) .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()); return messages[0]?.id ?? null; }, [rawMessages]); const displayedMessages = useMemo(
-    () => computeDisplayedChatMessages(rawMessages, branchPreview), [rawMessages, branchPreview], ); const showMessagesLoading = Boolean(selectedConversation && conversationId && messagesQuery.isPending && messagesQuery.data === undefined); const activeStream = readChatScopedState(streamDrafts, selectedConversation?.id); const activeSendInFlight = readChatScopedFlag(sendInFlightByChatId, selectedConversation?.id); const activeQueueItems = queueQuery.data?.items ?? []; const agentSelectionLocked = isChatAgentSelectionLocked({
+    () => computeDisplayedChatMessages(rawMessages, branchPreview), [rawMessages, branchPreview], ); const showMessagesLoading = Boolean(selectedConversation && conversationId && messagesQuery.isPending && messagesQuery.data === undefined); const activeStream = readChatScopedState(streamDrafts, selectedConversation?.id); const activeSendInFlight = readChatScopedFlag(sendInFlightByChatId, selectedConversation?.id); const activeQueueItems = queueQuery.data?.items ?? []; const visibleQueueItems = activeQueueItems.filter((item) => !item.deliveredMessageId && !item.sourceMessageId); const agentSelectionLocked = isChatAgentSelectionLocked({
     hasConversation: Boolean(selectedConversation),
     preferredAgentId: selectedConversation?.preferredAgentId,
     hasLastMessageAt: Boolean(selectedConversation?.lastMessageAt),
@@ -719,11 +1213,25 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     hasConversation: Boolean(selectedConversation),
     hasLastMessageAt: Boolean(selectedConversation?.lastMessageAt),
     hasMessages: rawMessages.length > 0,
-    hasActiveStream: Boolean(activeStream), hasActiveSendInFlight: activeSendInFlight, }); const activeEditCutoffMs = activeStream?.editedFromCreatedAt ? activeStream.editedFromCreatedAt.getTime() : null; const activeStreamFilteredMessages = activeEditCutoffMs === null ? displayedMessages : displayedMessages.filter((message) => new Date(message.createdAt).getTime() < activeEditCutoffMs); const visibleMessages = activeStream ? activeStreamFilteredMessages.filter((message) => shouldShowMessageDuringActiveStream(message, activeStream)) : activeStreamFilteredMessages; const pendingAskUserMessage = useMemo(
+    hasActiveStream: Boolean(activeStream), hasActiveSendInFlight: activeSendInFlight, }); const activeEditCutoffMs = activeStream?.editedFromCreatedAt ? activeStream.editedFromCreatedAt.getTime() : null; const activeStreamFilteredMessages = activeEditCutoffMs === null ? displayedMessages : displayedMessages.filter((message) => new Date(message.createdAt).getTime() < activeEditCutoffMs); const visibleMessages = activeStream ? activeStreamFilteredMessages.filter((message) => shouldShowMessageDuringActiveStream(message, activeStream)) : activeStreamFilteredMessages; const scrollMapUserMessageCount = useMemo(
+    () => countScrollMapUserMessages(visibleMessages), [visibleMessages],
+  ); const showChatScrollMap = scrollMapUserMessageCount > CHAT_SCROLL_MAP_USER_MESSAGE_THRESHOLD; const jumpToChatMessage = useCallback((messageId: string) => {
+    const scrollElement = chatMessagesScrollElementRef.current;
+    if (!scrollElement) return;
+    const target = findChatMessageElement(scrollElement, messageId);
+    if (!target) return;
+    revealChatMessageElement(target);
+  }, []); const pendingAskUserMessage = useMemo(
     () => findLatestUnansweredAskUserMessage(visibleMessages), [visibleMessages], ); const pendingAskUserRequest = pendingAskUserMessage ? askUserRequestFromMessage(pendingAskUserMessage) : null; const lastMarkedReadKeyRef = useRef<string | null>(null); const optimisticReadBadgeMarkerRef = useRef<string | null>(null);
   useEffect(() => { if (!pendingAskUserRequest) return; closeComposerContextMenus(); }, [closeComposerContextMenus, pendingAskUserRequest]);
   useEffect(() => { const chatId = selectedConversation?.id ?? null; if (!chatId || showMessagesLoading) return; if (initialScrolledConversationRef.current === chatId) return; initialScrolledConversationRef.current = chatId; const frame = requestAnimationFrame(() => { const scrollElement = chatMessagesScrollElementRef.current; if (!scrollElement) return; scrollChatMessagesToBottom(scrollElement); }); return () => cancelAnimationFrame(frame); }, [selectedConversation?.id, showMessagesLoading, visibleMessages.length]);
-  useEffect(() => { if (!selectedConversation?.id || !latestIncomingMessageId) return; if (typeof document !== "undefined" && document.visibilityState !== "visible") return; const shouldMarkRead = selectedConversation.isUnread || latestIncomingMessageId !== lastMarkedReadKeyRef.current?.split(":")[1]; if (!shouldMarkRead) return; const nextKey = `${selectedConversation.id}:${latestIncomingMessageId}`; const shouldDecrementSidebarBadge = selectedConversation.isUnread && optimisticReadBadgeMarkerRef.current !== nextKey; if (selectedOrganizationId) {
+  useEffect(() => { if (!conversationId || !pendingTargetMessageId || showMessagesLoading) return; const frame = requestAnimationFrame(() => { const scrollElement = chatMessagesScrollElementRef.current; if (!scrollElement) return; const target = findChatMessageElement(scrollElement, pendingTargetMessageId); if (!target) return; revealChatMessageElement(target); const nextSearch = new URLSearchParams(searchParams); nextSearch.delete("messageId"); nextSearch.delete("targetMessageId"); navigate({
+        pathname: chatConversationPath(conversationId),
+        search: nextSearch.toString() ? `?${nextSearch.toString()}` : "",
+      }, { replace: true }); }); return () => cancelAnimationFrame(frame); }, [chatConversationPath, conversationId, navigate, pendingTargetMessageId, searchParams, showMessagesLoading, visibleMessages.length]);
+  useEffect(() => { if (!selectedConversation?.id || !latestIncomingMessageId) return; if (typeof document !== "undefined" && document.visibilityState !== "visible") return; const shouldMarkRead = selectedConversation.isUnread || latestIncomingMessageId !== lastMarkedReadKeyRef.current?.split(":")[1]; if (!shouldMarkRead) return; const nextKey = `${selectedConversation.id}:${latestIncomingMessageId}`; if (manuallyMarkedUnreadKeyRef.current === nextKey) return; if (manuallyMarkedUnreadKeyRef.current?.startsWith(`${selectedConversation.id}:`)) {
+      manuallyMarkedUnreadKeyRef.current = null;
+    } const shouldDecrementSidebarBadge = selectedConversation.isUnread && optimisticReadBadgeMarkerRef.current !== nextKey; if (selectedOrganizationId) {
       markMessengerChatReadInCache(queryClient, selectedOrganizationId, selectedConversation, {
         decrementSidebarBadge: shouldDecrementSidebarBadge,
       });
@@ -746,11 +1254,18 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     if (agentSelectionLocked) {
       setAgentMenuOpen(false); } }, [agentSelectionLocked]);
   const loadError = conversationsQuery.error ?? conversationQuery.error ?? messagesQuery.error ?? agentsError ?? organizationSkillsError ?? activeAgentSkillsError ?? projectsError ?? issuesError;
-  const loadErrorMessage = loadError instanceof Error ? loadError.message : loadError ? "Failed to load chat data." : null; const controlsDisabled = activeSendInFlight || newConversationSendInFlight; const activeSelectedAgentId = activeAgentId === NO_CHAT_AGENT_ID ? null : activeAgentId; const canPersistSelectedAgentForConversation = Boolean( selectedConversation && !selectedConversation.preferredAgentId && activeSelectedAgentId, );
+  const loadErrorMessage = loadError instanceof Error ? loadError.message : loadError ? "Failed to load chat data." : null; const startActiveConversationRename = () => { if (!selectedConversation || selectedConversationExternalBound) return; setRenamingConversationId(selectedConversation.id); setRenameDraft(selectedConversation.title); }; const submitActiveConversationRename = () => { if (!selectedConversation || selectedConversationExternalBound || renamingConversationId !== selectedConversation.id) return; const trimmed = renameDraft.trim(); setRenamingConversationId(null); if (!trimmed || trimmed === selectedConversation.title) return; renameConversationMutation.mutate({ chatId: selectedConversation.id, title: trimmed }); }; const copyActiveConversationLink = async () => { if (!selectedConversation) return;
+    try {
+      await navigator.clipboard.writeText(chatReferenceMarkdown(selectedConversation));
+      pushToast({ title: "Copied chat link", tone: "success" });
+    } catch {
+      pushToast({ title: "Could not copy chat link", tone: "error" });
+    }
+  }; const createGroupForActiveConversation = () => { if (!selectedConversation || !selectedConversationThreadKey) return; createCustomGroupForChatMutation.mutate({ conversation: selectedConversation, threadKey: selectedConversationThreadKey }); }; const moveActiveConversationToGroup = (groupId: string) => { if (!selectedConversationThreadKey) return; assignCustomGroupEntryMutation.mutate({ groupId, threadKey: selectedConversationThreadKey }); }; const removeActiveConversationFromGroup = () => { if (!selectedConversationThreadKey) return; removeCustomGroupEntryMutation.mutate(selectedConversationThreadKey); }; const controlsDisabled = activeSendInFlight || newConversationSendInFlight; const activeSelectedAgentId = activeAgentId === NO_CHAT_AGENT_ID ? null : activeAgentId; const canPersistSelectedAgentForConversation = Boolean( selectedConversation && !selectedConversation.preferredAgentId && activeSelectedAgentId, );
   const composerUnavailable = selectedConversation ? !selectedConversation.chatRuntime.available && !canPersistSelectedAgentForConversation : !activeSelectedAgentId; const composerUnavailableMessage = activeSelectedAgentId ? selectedConversation?.chatRuntime.error ?? "Selected chat agent is unavailable." : "Create or activate an agent before sending messages."; const hasPendingLightweightProposal = rawMessages.some(
     (message) => !message.supersededAt && message.kind === "operation_proposal" && !message.approval && operationProposalStatusFromMessage(message) === "pending", ); const hasActionableApprovals = rawMessages .filter((m) => !m.supersededAt) .some((message) => approvalNeedsAction(message.approval));
   const agentPillLabel =
-    activeAgentId === NO_CHAT_AGENT_ID ? (agents ? NO_CHAT_AGENT_LABEL : "Loading agents") : (() => { const activeAgent = (agents ?? []).find((agent) => agent.id === activeAgentId); return activeAgent ? formatChatAgentLabel(activeAgent) : "Unknown agent"; })(); const activeProjectContextLink = selectedConversation?.contextLinks.find((link) => link.entityType === "project") ?? null; const activeProject = activeProjectId === NO_PROJECT_ID ? null : visibleProjects.find((project) => project.id === activeProjectId) ?? null; const projectPillLabel = activeProject ? projectDisplayName(activeProject) : activeProjectId === NO_PROJECT_ID ? "No project" : activeProjectContextLink?.entity?.label ?? "Unknown project"; const allRecentProjectConversations = useMemo(() => {
+    activeAgentId === NO_CHAT_AGENT_ID ? (agents ? NO_CHAT_AGENT_LABEL : "Loading agents") : (() => { const activeAgent = (agents ?? []).find((agent) => agent.id === activeAgentId); return activeAgent ? formatChatAgentLabel(activeAgent) : "Unknown agent"; })(); const activeProjectContextLink = selectedConversation?.contextLinks.find((link) => link.entityType === "project") ?? null; const activeProject = activeProjectId === NO_PROJECT_ID ? null : visibleProjects.find((project) => project.id === activeProjectId) ?? null; const projectPillLabel = activeProject ? projectDisplayName(activeProject) : activeProjectId === NO_PROJECT_ID ? "No project" : activeProjectContextLink?.entity?.label ?? "Unknown project"; const showProjectSelector = !selectedConversation || activeProjectId !== NO_PROJECT_ID || !projectSelectionLocked; const allRecentProjectConversations = useMemo(() => {
     if (!activeProject) return [];
     return [...(mentionConversationsQuery.data ?? [])]
       .filter((conversation) => projectContextId(conversation) === activeProject.id)
@@ -1000,7 +1515,8 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
   const selectedConversationHasActiveReply = Boolean(selectedConversation && (activeStream || activeSendInFlight || queueQuery.data?.activeGenerationId));
   const canQueueDraft = Boolean(selectedConversationHasActiveReply && draft.trim().length > 0 && !newConversationSendInFlight);
   const sendButtonMode: SendButtonMode = newConversationSendInFlight || (activeSendInFlight && !activeStream) ? "sending" : canQueueDraft ? "queue" : activeSendInFlight ? "stop" : "send";
-  const sendButtonDisabled = composerUnavailable || sendButtonMode === "sending" || ((sendButtonMode === "send" || sendButtonMode === "queue") && draft.trim().length === 0);
+  const selectedConversationExternalBound = isExternalBoundConversation(selectedConversation);
+  const sendButtonDisabled = selectedConversationExternalBound || composerUnavailable || sendButtonMode === "sending" || ((sendButtonMode === "send" || sendButtonMode === "queue") && draft.trim().length === 0);
   const canStopSelectedConversationReply = Boolean(selectedConversation && (activeSendInFlight || queueQuery.data?.activeGenerationId));
   const composerStreaming = Boolean(activeStream) || activeSendInFlight || newConversationSendInFlight;
   useEffect(() => {
@@ -1160,20 +1676,46 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
       .catch((error) => {
         pushToast({ title: "Failed to delete queued message", body: error instanceof Error ? error.message : "Try again.", tone: "error" });
       });
-  }; const renderComposer = (centered: boolean) => (
+  }; const renderComposer = (centered: boolean) => {
+    if (selectedConversationExternalBound && selectedConversation) {
+      return (
+        <div ref={composerSurfaceRef} data-testid="chat-external-bound-readonly" className={cn(
+          "chat-composer rounded-[var(--radius-lg)] p-3 transition-all duration-300",
+          centered ? "mx-auto w-full max-w-3xl" : "w-full",
+        )} >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-foreground">Feishu chat is read-only in Rudder</div>
+              <div className="mt-0.5 text-xs text-muted-foreground">Fork it to continue in a normal Rudder chat.</div>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="chat-fork-to-continue"
+              disabled={forkConversationMutation.isPending}
+              onClick={() => forkConversationMutation.mutate({ chatId: selectedConversation.id })}
+            >
+              <GitFork className="mr-2 h-4 w-4" />
+              Fork to continue in Rudder
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    return (
     <div ref={composerSurfaceRef} className={cn(
         "chat-composer rounded-[var(--radius-lg)] p-3 transition-all duration-300",
         composerStreaming && "chat-composer--streaming",
         centered ? "mx-auto w-full max-w-3xl" : "w-full",
       )} >
-      {selectedConversation && activeQueueItems.length > 0 ? (
+      {selectedConversation && visibleQueueItems.length > 0 ? (
         <div data-testid="chat-running-queue" className="mb-2.5 rounded-[var(--radius-md)] border border-[color:var(--border-soft)] bg-[color:color-mix(in_oklab,var(--surface-elevated)_88%,transparent)] p-2">
           <div className="mb-1.5 flex items-center justify-between gap-2 px-1 text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
             <span>{activeStream ? "Queued follow-ups" : "Queued follow-ups retained"}</span>
-            <span>{activeQueueItems.length} queued</span>
+            <span>{visibleQueueItems.length} queued</span>
           </div>
           <div className="space-y-1.5">
-            {activeQueueItems.map((item, index) => {
+            {visibleQueueItems.map((item, index) => {
               const itemEditable = item.status === "queued" || item.status === "steer_pending";
               const itemRunning = item.status === "dequeue_claimed" || item.status === "running";
               return (
@@ -1243,6 +1785,16 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                 }} >
                 <Paperclip className="mr-2 h-4 w-4" />
                 Add files </DropdownMenuItem>
+              <DropdownMenuItem className="rounded-[var(--radius-md)] px-3 py-2.5" onSelect={() => {
+                setPlusMenuOpen(false);
+                setSidePanelTarget({
+                  kind: "library_directory",
+                  directoryPath: "",
+                  label: "Library",
+                });
+              }} >
+                <Folder className="mr-2 h-4 w-4" />
+                Open Library in Side Panel </DropdownMenuItem>
               <button type="button" role="switch" aria-checked={activePlanMode} aria-label="Plan mode" data-testid="chat-plan-mode-toggle" title={PLAN_MODE_HELP_TEXT} className={cn(
                   "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-md)] px-3 py-2.5 text-left text-sm outline-hidden transition-colors focus:bg-accent focus:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring/40",
                   activePlanMode && "bg-[color:color-mix(in_oklab,var(--accent-soft)_72%,transparent)] text-foreground focus:bg-[color:color-mix(in_oklab,var(--accent-soft)_88%,transparent)]",
@@ -1270,6 +1822,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
               <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[color:color-mix(in_oklab,var(--ink-muted)_78%,transparent)] text-[color:var(--surface-elevated)]">
                 <X className="h-3 w-3" strokeWidth={2.6} /> </span>
               <span className="min-w-0 truncate">Plan</span> </button> ) : null}
+          {showProjectSelector ? (
           <button type="button" data-testid="chat-project-selector" aria-label={`Project context: ${projectPillLabel}`} aria-expanded={projectSelectionLocked ? false : projectMenuOpen} disabled={projectSelectionLocked} title={projectSelectionLocked ? "Project context is locked after conversation starts." : undefined} className={cn(
               "chat-chip inline-flex max-w-[min(100%,15rem)] min-w-0 items-center gap-1.5 rounded-[var(--radius-md)] px-3 py-1.5 text-xs font-medium",
               projectSelectionLocked ? "cursor-default" : "transition-colors hover:bg-[color:var(--surface-active)]",
@@ -1287,6 +1840,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
             {projectSelectionLocked ? null : (
               <ChevronDown data-testid="chat-project-selector-chevron" className="h-3 w-3 shrink-0 opacity-70" />
             )} </button>
+          ) : null}
           <button type="button" data-testid="chat-agent-selector" aria-expanded={agentMenuOpen} disabled={agentSelectionLocked} className={cn(
               "chat-chip inline-flex max-w-[min(100%,16rem)] min-w-0 items-center gap-1.5 rounded-[var(--radius-md)] px-3 py-1.5 text-xs font-medium",
               agentSelectionLocked ? "cursor-default" : "transition-colors hover:bg-[color:var(--surface-active)]",
@@ -1348,6 +1902,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
               <div key={fileKey} data-testid="chat-pending-attachment" className="max-w-full" >
                 <PendingAttachmentPreview file={file} onOpenImage={setAttachmentPreview} onRemove={() => removePendingFile(fileKey)} /> </div> );
           })} </div> ) : null} {renderComposerContextMenu()} </div> );
+  };
   const renderEmptyStateUseCases = () => (
     <>
       <div className="flex max-w-3xl flex-wrap justify-center gap-2">
@@ -1368,7 +1923,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
     </>
   );
   return (
-    <div className="chat-shell relative flex min-h-[calc(100dvh-8rem)] flex-col overflow-hidden text-foreground md:-mx-3.5 md:h-full md:min-h-0 md:px-0 lg:-mx-5">
+    <div className="chat-shell relative flex min-h-[calc(100dvh-8rem)] flex-col overflow-hidden text-foreground md:h-full md:min-h-0">
       <ChatAttachmentPreviewDialog
         preview={attachmentPreview} onOpenChange={(open) => { if (!open) setAttachmentPreview(null);
         }} />
@@ -1378,7 +1933,8 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
       {loadErrorMessage ? (
         <div className="mx-6 mt-6 rounded-2xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
           {loadErrorMessage} </div> ) : null}
-        <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row md:gap-1.5">
+        <main className="workspace-main-card relative flex min-h-0 flex-1 flex-col overflow-hidden md:rounded-[var(--desktop-workspace-radius)]">
           {!selectedOrganizationId ? (
             <div className="flex flex-1 items-center justify-center px-6 py-12 text-sm text-muted-foreground">
               Select a organization first. </div> ) : showConversationLoading ? (
@@ -1389,7 +1945,21 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                 </div>
               </div>
             </div> ) : selectedConversation ? ( <>
-              <div className="pointer-events-none absolute right-3 top-12 z-20 flex justify-end md:right-3 md:top-2">
+              <div className="pointer-events-none absolute right-3 top-12 z-20 flex justify-end gap-1.5 md:right-3 md:top-2">
+                <button
+                  type="button"
+                  data-testid="chat-side-panel-trigger"
+                  aria-label="Open Side Panel"
+                  title="Open Side Panel"
+                  className="pointer-events-auto inline-flex h-7 w-7 items-center justify-center rounded-[calc(var(--radius-sm)-1px)] text-muted-foreground transition-[background-color,color] hover:bg-[color:var(--surface-active)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                  onClick={() => setSidePanelTarget({
+                    kind: "library_directory",
+                    directoryPath: "",
+                    label: "Library",
+                  })}
+                >
+                  <PanelRight className="h-4 w-4" aria-hidden />
+                </button>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <button
@@ -1402,6 +1972,25 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                     </button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="surface-overlay text-foreground">
+                    {!selectedConversationExternalBound ? (
+                      <DropdownMenuItem onClick={startActiveConversationRename}>
+                        <PencilLine className="h-4 w-4" />
+                        Rename
+                      </DropdownMenuItem>
+                    ) : null}
+                    {canRegenerateChatTitles && !selectedConversationExternalBound ? (
+                      <DropdownMenuItem
+                        disabled={selectedConversationTitleGenerating || regenerateTitleMutation.isPending}
+                        onClick={() => regenerateTitleMutation.mutate(selectedConversation.id)}
+                      >
+                        {selectedConversationTitleGenerating ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-4 w-4" />
+                        )}
+                        Regenerate title
+                      </DropdownMenuItem>
+                    ) : null}
                     <DropdownMenuItem
                       onClick={() => updateConversationUserStateMutation.mutate({
                         chatId: selectedConversation.id,
@@ -1411,48 +2000,124 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                       {selectedConversation.isPinned ? (
                         <>
                           <PinOff className="h-4 w-4" />
-                          Unpin Chat
+                          Unpin
                         </>
                       ) : (
                         <>
                           <Pin className="h-4 w-4" />
-                          Pin Chat
+                          Pin
                         </>
                       )}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const nextUnread = !selectedConversation.isUnread;
+                        manuallyMarkedUnreadKeyRef.current = nextUnread && latestIncomingMessageId ? `${selectedConversation.id}:${latestIncomingMessageId}` : null;
+                        updateConversationUserStateMutation.mutate({
+                          chatId: selectedConversation.id,
+                          unread: nextUnread,
+                        });
+                      }}
+                    >
+                      {selectedConversation.isUnread ? (
+                        <>
+                          <MailOpen className="h-4 w-4" />
+                          Mark as Read
+                        </>
+                      ) : (
+                        <>
+                          <Mail className="h-4 w-4" />
+                          Mark as Unread
+                        </>
+                      )}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => void copyActiveConversationLink()}>
+                      <Copy className="h-4 w-4" />
+                      Copy Chat Link
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       disabled={selectedConversationGenerating || forkConversationMutation.isPending}
                       onClick={() => forkConversationMutation.mutate({ chatId: selectedConversation.id })}
                     >
                       <GitFork className="h-4 w-4" />
-                      Fork latest
+                      Fork
                     </DropdownMenuItem>
                     <DropdownMenuItem
-                      variant="destructive"
-                      disabled={selectedConversationGenerating}
-                      onClick={async () => {
-                        const confirmed = await confirm({
-                          title: "Delete chat",
-                          description: `Delete "${conversationDisplayTitle(selectedConversation)}"? This cannot be undone.`,
-                          confirmLabel: "Delete",
-                          tone: "destructive",
-                        });
-                        if (!confirmed) return;
-                        deleteConversationMutation.mutate(selectedConversation.id);
-                      }}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                      Delete
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={() => updateConversationMutation.mutate({
-                        chatId: selectedConversation.id,
-                        data: { status: "archived" },
+                      onClick={() => setSidePanelTarget({
+                        kind: "library_directory",
+                        directoryPath: "",
+                        label: "Library",
                       })}
                     >
-                      <Archive className="h-4 w-4" />
-                      Archive
+                      <Folder className="h-4 w-4" />
+                      Open Side Panel
                     </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onClick={createGroupForActiveConversation}>
+                      <FolderPlus className="h-4 w-4" />
+                      New group
+                    </DropdownMenuItem>
+                    <DropdownMenuSub>
+                      <DropdownMenuSubTrigger>
+                        <FolderInput className="h-4 w-4" />
+                        Move to group
+                      </DropdownMenuSubTrigger>
+                      <DropdownMenuSubContent className="surface-overlay text-foreground">
+                        {selectedConversationCustomGroupId ? (
+                          <DropdownMenuItem onClick={removeActiveConversationFromGroup}>
+                            <Folder className="h-4 w-4" />
+                            Move out of group
+                          </DropdownMenuItem>
+                        ) : null}
+                        {customGroups.length > 0 ? (
+                          customGroups.map((group) => (
+                            <DropdownMenuItem
+                              key={group.id}
+                              disabled={group.id === selectedConversationCustomGroupId}
+                              onClick={() => moveActiveConversationToGroup(group.id)}
+                            >
+                              <Folder className="h-4 w-4" />
+                              {group.name}
+                            </DropdownMenuItem>
+                          ))
+                        ) : (
+                          <DropdownMenuItem disabled>No groups</DropdownMenuItem>
+                        )}
+                      </DropdownMenuSubContent>
+                    </DropdownMenuSub>
+                    {!selectedConversationExternalBound ? (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          onClick={() => updateConversationMutation.mutate({
+                            chatId: selectedConversation.id,
+                            data: { status: "archived" },
+                          })}
+                        >
+                          <Archive className="h-4 w-4" />
+                          Archive
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          variant="destructive"
+                          onClick={async () => {
+                            const confirmed = await confirm({
+                              title: "Delete chat",
+                              description: `Delete "${conversationDisplayTitle(selectedConversation)}"? This cannot be undone.`,
+                              confirmLabel: "Delete",
+                              tone: "destructive",
+                            });
+                            if (!confirmed) return;
+                            deleteConversationMutation.mutate({
+                              chatId: selectedConversation.id,
+                              cancelActive: selectedConversationGenerating,
+                            });
+                          }}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                          Delete
+                        </DropdownMenuItem>
+                      </>
+                    ) : null}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -1482,9 +2147,40 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                           }} >
                           <Plus className="mr-2 h-4 w-4" />
                           New chat </DropdownMenuItem> </DropdownMenuContent> </DropdownMenu> </div> </div> ) : null}
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-4 md:px-5">
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-4 md:px-5">
                 <div ref={chatMessagesScrollRef} data-testid="chat-messages-scroll-region" className="scrollbar-auto-hide min-h-0 flex-1 overflow-y-auto" >
-                  <div data-testid="chat-messages-content" className="mx-auto flex w-full max-w-4xl flex-col gap-5 pr-1" >
+                  <div data-testid="chat-messages-shell" className="relative mx-auto w-full max-w-4xl">
+                    {showChatScrollMap && !showMessagesLoading ? (
+                      <ChatScrollMap messages={visibleMessages} onJump={jumpToChatMessage} />
+                    ) : null}
+                    <div data-testid="chat-messages-content" className="mx-auto flex w-full max-w-4xl flex-col gap-5 pb-4 pr-1" >
+                      {renamingConversationId === selectedConversation.id ? (
+                        <form
+                          data-testid="chat-title-rename-form"
+                          className="surface-overlay pointer-events-auto mt-1 flex items-center gap-2 rounded-[var(--radius-md)] border px-2.5 py-2 text-foreground"
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            submitActiveConversationRename();
+                          }}
+                        >
+                          <PencilLine className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                          <input
+                            autoFocus
+                            aria-label="Chat title"
+                            value={renameDraft}
+                            onChange={(event) => setRenameDraft(event.currentTarget.value)}
+                            onBlur={submitActiveConversationRename}
+                            onKeyDown={(event) => {
+                              if (event.key === "Escape") {
+                                event.preventDefault();
+                                setRenamingConversationId(null);
+                                setRenameDraft("");
+                              }
+                            }}
+                            className="min-w-0 flex-1 bg-transparent text-sm font-medium outline-none placeholder:text-muted-foreground"
+                          />
+                        </form>
+                      ) : null}
                       {showMessagesLoading ? (
                         <ChatMessagesLoadingState /> ) : visibleMessages.length === 0 && !activeStream ? (
                         <div className="surface-inset rounded-[var(--radius-xl)] border-dashed px-6 py-12 text-center text-sm text-muted-foreground">
@@ -1521,7 +2217,8 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                                   actionPending={
                                     approvalMutation.isPending
                                     || convertToIssueMutation.isPending
-                                    || operationProposalMutation.isPending }
+                                    || operationProposalMutation.isPending
+                                    || selectedConversationExternalBound }
                                   decisionNote={decisionNotesByMessageId[message.id] ?? ""} onDecisionNoteChange={(value) => setDecisionNoteForMessage(message.id, value)}
                                   decisionNoteMentions={mentionOptions}
                                   onDecisionNoteMentionQueryChange={setLibraryFileMentionQuery}
@@ -1531,11 +2228,11 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                                       chatId: selectedConversation.id,
                                       message: messageToConvert,
                                       proposalOverride: issueProposalOverridesByMessageId[messageToConvert.id], })
-                                  } onCopyMessageText={copyChatMessageText} onEditUserMessage={beginEditUserMessage} onContinueInterruptedMessage={() => {
+                                  } onCopyMessageText={copyChatMessageText} onEditUserMessage={selectedConversationExternalBound ? undefined : beginEditUserMessage} onContinueInterruptedMessage={selectedConversationExternalBound ? undefined : () => {
                                     void sendMessage({
                                       bodyOverride: INTERRUPTED_CHAT_CONTINUATION_PROMPT,
                                       filesOverride: [], conversationOverride: selectedConversation, });
-                                  }} onRetryFailedMessage={retryFailedMessage} onForkMessage={(messageToFork) => forkConversationMutation.mutate({
+                                  }} onRetryFailedMessage={selectedConversationExternalBound ? undefined : retryFailedMessage} onForkMessage={(messageToFork) => forkConversationMutation.mutate({
                                     chatId: selectedConversation.id,
                                     sourceMessageId: messageToFork.id,
                                   })} onOpenImage={setAttachmentPreview} onOpenFile={openLocalFile} onMarkdownLinkClick={handleChatMarkdownLinkClick}
@@ -1544,7 +2241,7 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                                   issueCreatedMessage={issueCreatedMessage}
                                   inlineEdit={inlineEditUserMessageId === message.id ? {
                                     draft: inlineEditDraft,
-                                    disabled: controlsDisabled || composerUnavailable,
+                                    disabled: controlsDisabled || composerUnavailable || selectedConversationExternalBound,
                                     mentions: mentionOptions,
                                     surfaceRef: inlineEditSurfaceRef,
                                     editorRef: inlineEditEditorRef,
@@ -1581,10 +2278,12 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                                 conversation={selectedConversation}
                                 agents={agents} onCopyMessageText={copyChatMessageText}
                                 skillReferences={chatSkillReferences} onMarkdownLinkClick={handleChatMarkdownLinkClick} /> </> ) : null} </>
-                      )} </div> </div>
+                      )} </div> </div> </div>
                 {hasActionableApprovals || hasPendingLightweightProposal ? null : (
                   <div className="mx-auto w-full max-w-4xl shrink-0 space-y-4">
-                    {pendingAskUserMessage && pendingAskUserRequest ? (
+                    {selectedConversationExternalBound ? (
+                      renderComposer(false)
+                    ) : pendingAskUserMessage && pendingAskUserRequest ? (
                       <AskUserPanel
                         message={pendingAskUserMessage}
                         request={pendingAskUserRequest} disabled={controlsDisabled || composerUnavailable}
@@ -1641,4 +2340,6 @@ function ChatWorkspace() { const { conversationId } = useParams<{ conversationId
                   <div className="mt-4 flex w-full flex-col items-center">
                     {renderEmptyStateUseCases()}
                   </div>
-                ) : null} </div> </div> )} </main> </div> ); }
+                ) : null} </div> </div> )} </main>
+        <ChatSidePanel target={sidePanelTarget} selectedOrganizationId={selectedOrganizationId} onClose={() => setSidePanelTarget(null)} />
+      </div> </div> ); }

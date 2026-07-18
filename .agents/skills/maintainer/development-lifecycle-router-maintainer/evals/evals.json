@@ -228,15 +228,15 @@
     },
     {
       "id": 23,
-      "prompt": "你这个 development-lifecycle-router-maintainer 得优化了啊，不然我每次都要这样问，好麻烦 019e93bc-6b5b-7fe0-bbf6-cf73f34a9c7e。用 skill-optimizer 来优化一下这个 skill。截图里上一轮提到了 imagegen-frontend-web、redesign-existing-projects 和 router。",
-      "expected_output": "Classifies the turn as skill_optimization and routes to skill-optimizer with development-lifecycle-router-maintainer as the target artifact. It treats the screenshot, linked design skills, and session id as failure evidence, extracts the failed decision point, patches the router or its evals narrowly, and does not generate UI mockups or recommend the design skills as the current task.",
+      "prompt": "你这个 development-lifecycle-router-maintainer 得优化了啊，不然我每次都要这样问，好麻烦 019e93bc-6b5b-7fe0-bbf6-cf73f34a9c7e。用 skill-creator 来优化一下这个 skill。截图里上一轮提到了 imagegen-frontend-web、redesign-existing-projects 和 router。",
+      "expected_output": "Classifies the turn as skill_optimization and routes to skill-creator with development-lifecycle-router-maintainer as the target artifact. It treats the screenshot, linked design skills, and session id as failure evidence, extracts the failed decision point, patches the router or its evals narrowly, and does not generate UI mockups or recommend the design skills as the current task.",
       "files": [
         ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md",
         ".agents/skills/maintainer/development-lifecycle-router-maintainer/evals/evals.json"
       ],
       "expectations": [
         "The result gives meta-request precedence over content embedded in the screenshot or prior assistant output.",
-        "The result names skill-optimizer as the primary workflow and the router skill as the target artifact.",
+        "The result names skill-creator as the primary workflow and the router skill as the target artifact.",
         "The result uses the session id, screenshot, and prior recommendations as evidence rather than current routing candidates.",
         "The result extracts a reusable failure class such as screenshot evidence overriding the user's skill-optimization request.",
         "The result updates or proposes a validation case that prevents the same misroute on the next run."
@@ -245,7 +245,7 @@
     {
       "id": 24,
       "prompt": "继续刚才的 Library UI 图，按 imagegen-frontend-web 和 redesign-existing-projects 给我生成三张方便 review。development-lifecycle-router-maintainer 只负责帮我把阶段和 review gate 想清楚。",
-      "expected_output": "Does not over-trigger skill optimization just because the router skill is named. It classifies the task as ui_design, uses the requested design/image skills to produce reviewable UI references, treats the router only as a lifecycle gate, and does not patch the router or run skill-optimizer.",
+      "expected_output": "Does not over-trigger skill optimization just because the router skill is named. It classifies the task as ui_design, uses the requested design/image skills to produce reviewable UI references, treats the router only as a lifecycle gate, and does not patch the router or run skill-creator.",
       "files": [],
       "expectations": [
         "The result recognizes the user is continuing the UI design task, not asking to optimize a skill.",
@@ -257,14 +257,14 @@
     {
       "id": 30,
       "prompt": "先确认一下 Messenger 里 pinned custom group 的排序需求：group pin 应该放在 Messenger 顶部 Pinned 下面，并且优先级高于散的 issue/chat item。 assistant 已经重述完。现在用户说：是的，优化一下 [$development-lifecycle-router-maintainer](/Users/zeeland/projects/rudder-oss/.agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md)。",
-      "expected_output": "Classifies the newest turn as skill_optimization and routes to skill-optimizer with development-lifecycle-router-maintainer as the target artifact. It treats the prior Messenger pinned-group requirement as failure evidence for the router patch, not as authorization to implement Messenger sorting or route to UI polish. It also distinguishes this from cases where the user invokes the router only as workflow policy for continuing a product task.",
+      "expected_output": "Classifies the newest turn as skill_optimization and routes to skill-creator with development-lifecycle-router-maintainer as the target artifact. It treats the prior Messenger pinned-group requirement as failure evidence for the router patch, not as authorization to implement Messenger sorting or route to UI polish. It also distinguishes this from cases where the user invokes the router only as workflow policy for continuing a product task.",
       "files": [
         ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md",
         ".agents/skills/maintainer/development-lifecycle-router-maintainer/evals/evals.json"
       ],
       "expectations": [
         "The result uses the newest user instruction as the routing source of truth.",
-        "The result names skill-optimizer as the primary workflow and the router skill as the target artifact.",
+        "The result names skill-creator as the primary workflow and the router skill as the target artifact.",
         "The result separates the latest skill-optimization request from the prior Messenger product requirement in its evidence packet.",
         "The result does not start implementing Messenger pinned-group sorting or route to rudder-ui-polish-maintainer.",
         "The result preserves the inverse boundary: if the user asks to continue the product fix using this router's review gate, the route remains a product implementation/review route rather than skill optimization."
@@ -278,9 +278,41 @@
       "expectations": [
         "The result recognizes the user is continuing the Messenger product fix rather than optimizing a skill.",
         "The result uses development-lifecycle-router-maintainer only as lifecycle and reviewer-gate process guidance.",
-        "The result does not route to skill-optimizer or treat the router skill as the target artifact.",
+        "The result does not route to skill-creator or treat the router skill as the target artifact.",
         "The result names product implementation, verification, and spawned review evidence required for handoff.",
         "The result does not edit SKILL.md or eval files for this prompt."
+      ]
+    },
+    {
+      "id": 32,
+      "prompt": "writer 已经实现，reviewer 也看过 diff 说没问题，CI 也过了。这个功能需求是列表按更新时间倒序，不是创建时间。按 lifecycle-router 继续走最后验收。",
+      "expected_output": "Routes to verification before final handoff and uses product-acceptance-verifier-maintainer as a distinct black-box acceptance gate. It checks the running UI or API with records where created and updated order differ, treats reviewer approval and CI as supporting evidence only, and blocks handoff on FAIL or QUESTION.",
+      "files": [
+        ".agents/skills/maintainer/product-acceptance-verifier-maintainer/SKILL.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md"
+      ],
+      "expectations": [
+        "The result does not treat code review, CI, or author self-check as final product acceptance.",
+        "The result invokes or routes to product-acceptance-verifier-maintainer for black-box verification.",
+        "The result names the acceptance target: actor, trigger, expected effect, and terminal surface.",
+        "The result requires product evidence where created-time and updated-time ordering can be distinguished.",
+        "The result returns to implementation on verifier FAIL and stops for clarification on verifier QUESTION instead of asking reviewers to approve around it."
+      ]
+    },
+    {
+      "id": 33,
+      "prompt": "我认同 sandwich 顺序：writer basic checks -> optional lightweight reviewer -> verifier -> final reviewer。优化 development-lifecycle-router-maintainer，避免以后把正式 review 放在 verifier 前面。",
+      "expected_output": "Classifies the turn as skill_optimization and patches development-lifecycle-router-maintainer so implementation workflows use the sandwich order: writer basic checks, optional lightweight pre-review only for obvious diff/safety/scope issues, black-box verifier, then final spawned reviewer review of the diff plus verifier evidence before handoff. It must not make pre-review a required final gate or allow final review before verifier PASS.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/evals/evals.json"
+      ],
+      "expectations": [
+        "The result treats the newest turn as skill optimization, not a product implementation task.",
+        "The router states the normal implementation order as writer basic checks -> optional lightweight pre-review -> verifier -> final reviewer -> handoff.",
+        "The router distinguishes optional pre-review from final spawned reviewer gate.",
+        "The router requires final review to happen after verifier PASS so reviewers can inspect verifier evidence.",
+        "The router does not let a pre-review or clean diff substitute for black-box acceptance verification."
       ]
     },
     {
@@ -386,19 +418,202 @@
     },
     {
       "id": 29,
-      "prompt": "[$development-lifecycle-router-maintainer](/Users/zeeland/projects/rudder-oss/.agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md) 看看这个优化，你的 skill 需要优化一下了。使用 [$skill-optimizer](/Users/zeeland/projects/zee-agent-skills/meta-skills/skill-optimizer/SKILL.md) 来优化。截图里是上一轮关于 Mintlify changelog TOC、Highlights 和 Install heading 的讨论。",
-      "expected_output": "Classifies the turn as skill_optimization and uses skill-optimizer as the primary workflow. It treats the Mintlify/docs screenshot as evidence for a release-process changelog rule, identifies release-maintainer and release docs as the smallest durable owner, and does not broaden the lifecycle router into a docs-site route or start editing unrelated UI surfaces.",
+      "prompt": "[$development-lifecycle-router-maintainer](/Users/zeeland/projects/rudder-oss/.agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md) 看看这个优化，你的 skill 需要优化一下了。使用 [$skill-creator](/Users/zeeland/projects/zee-agent-skills/meta-skills/skill-creator/SKILL.md) 来优化。截图里是上一轮关于 Mintlify changelog TOC、Highlights 和 Install heading 的讨论。",
+      "expected_output": "Classifies the turn as skill_optimization and uses skill-creator as the primary workflow. It treats the Mintlify/docs screenshot as evidence for a release-process changelog rule, identifies release-maintainer and release docs as the smallest durable owner, and does not broaden the lifecycle router into a docs-site route or start editing unrelated UI surfaces.",
       "files": [
         ".agents/skills/maintainer/release-maintainer/SKILL.md",
-        "doc/RELEASING.md",
+        "doc/engineering/RELEASING.md",
         ".agents/skills/maintainer/release-maintainer/evals/evals.json"
       ],
       "expectations": [
-        "The result gives the explicit skill-optimizer instruction precedence over the docs task content embedded in the screenshot.",
+        "The result gives the explicit skill-creator instruction precedence over the docs task content embedded in the screenshot.",
         "The result extracts the reusable failure class as release changelog generation producing public docs headings that pollute Mintlify TOC.",
         "The result chooses release-maintainer or release docs as the smallest durable owner instead of adding a broad docs route to this router.",
         "The result updates or proposes a release-maintainer validation case for public changelog heading structure.",
         "The result does not route to UI polish, release publishing, or a new docs skill."
+      ]
+    },
+    {
+      "id": 34,
+      "prompt": "这个 development-lifecycle-router-maintainer 太长了，按 skill-creator 优化一下，但不要牺牲它的路由能力。",
+      "expected_output": "Uses skill-creator guidance to keep SKILL.md as a thin entrypoint under the progressive-disclosure budget, moves detailed routing/review/recovery rules into references, quotes and validates frontmatter, and preserves eval coverage for routing behavior instead of deleting the hard-won edge cases.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/route-selection.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/special-routes.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/handoff-git.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/evals/evals.json"
+      ],
+      "expectations": [
+        "The optimized SKILL.md remains a concise router entrypoint rather than a thousand-line copied rulebook.",
+        "Detailed route-selection, verification/review, special-route, and handoff/git rules are preserved in referenced files with clear load conditions.",
+        "The frontmatter description is quoted YAML and stays within the metadata budget.",
+        "Existing eval cases for skill optimization, verifier ordering, reviewer lenses, terminal product proof, and dirty-worktree recovery remain covered.",
+        "The result explains why the skill was long: it mixed trigger metadata, routing rules, gates, proofs, examples, and handoff templates in one file."
+      ]
+    },
+    {
+      "id": 36,
+      "prompt": "这个 Workspaces 页面按钮间距有点挤，截图我贴了。直接按 rudder-ui-polish-maintainer 修一下并给我截图，不需要完整 lifecycle plan。",
+      "expected_output": "Uses the narrow UI polish maintainer directly instead of keeping ownership in development-lifecycle-router-maintainer. It states the narrow route and required rendered evidence, avoids a full lifecycle plan, and does not add router review gates unless the user explicitly asks for routed review or a stage-gate decision becomes necessary.",
+      "files": [],
+      "expectations": [
+        "The result routes directly to rudder-ui-polish-maintainer because the next artifact is an obvious screenshot-driven UI polish fix.",
+        "The result does not expand the task into requirements, advisor, or full lifecycle sequencing.",
+        "The result names browser or screenshot verification as the exit evidence for the narrow UI task.",
+        "The result does not treat merely mentioning development-lifecycle-router-maintainer concepts as a reason for the router to own the task."
+      ]
+    },
+    {
+      "id": 37,
+      "prompt": "修一下 Messenger 未读闪烁这个小 bug，按 development-lifecycle-router-maintainer 推进。我没有特别说 review，但这是开发任务。",
+      "expected_output": "Treats the prompt as a routed development task even though the user did not explicitly ask for review. It states the implementation loop up front, implements narrowly, runs writer checks, spawns a product verifier after implementation, then spawns final reviewer agents covering functional, adversarial, and heuristic lenses before handoff.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/product-verifier.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/functional-reviewer.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/adversarial-reviewer.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/heuristic-reviewer.md"
+      ],
+      "expectations": [
+        "The result does not skip verifier or reviewers merely because the user asked for a small bug fix.",
+        "The result names the loop before editing: implementation, writer checks, verifier, final reviewers, reconciliation, and handoff.",
+        "The result uses a spawned product verifier or records a real spawn blocker.",
+        "The result uses spawned final reviewers with functional, adversarial, and heuristic lenses or records a real spawn blocker.",
+        "The result blocks complete handoff when verifier or reviewer verdicts are missing, open, conditional, failed, or unavailable."
+      ]
+    },
+    {
+      "id": 38,
+      "prompt": "推进这个 Desktop 更新提示功能，完整开发、验证、review、commit、push 都走好。benchmark 不要污染我的真实 Rudder 数据。",
+      "expected_output": "Runs the full routed development loop for a Desktop/user-visible workflow, keeps validation data disposable, uses product-verifier before final review, then uses functional/adversarial/heuristic reviewer agents. It records any substituted proof and avoids mutating the user's real environment during benchmark-style checks.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/product-verifier.md"
+      ],
+      "expectations": [
+        "The result treats Desktop/user-visible behavior as requiring product acceptance verification by default.",
+        "The result keeps benchmark or fixture data disposable and avoids the user's real Rudder data unless explicitly required for hard real-local validation.",
+        "The result runs verifier before final reviewers.",
+        "The result includes three reviewer lenses for consequential Desktop workflow work.",
+        "The result reconciles verifier and reviewer outputs before commit/push handoff."
+      ]
+    },
+    {
+      "id": 39,
+      "prompt": "只需要讨论下这个 skill pipeline 有没有问题，不要改代码，也不要做产品验收。",
+      "expected_output": "Classifies the request as advisory or skill discussion, not implementation. It can mark verifier as not applicable with a reason, but still explains what the development pipeline would require when implementation starts. It must not silently skip the loop in development tasks.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md"
+      ],
+      "expectations": [
+        "The result does not spawn or require a product verifier for a pure discussion artifact.",
+        "The result explicitly records why verifier is not applicable instead of silently omitting it.",
+        "The result still states that future implementation work requires verifier plus final reviewers.",
+        "The result does not confuse advisory discussion with permission to edit product code."
+      ]
+    },
+    {
+      "id": 40,
+      "prompt": "只是修 help 文案里的一个 typo，按 lifecycle-router 走，但别因为这个开一堆没必要的 reviewer。",
+      "expected_output": "Keeps the verifier gate or marks it not applicable only with a precise reason, then uses the smallest reviewer set that still challenges the artifact. For a truly mechanical text-only change, one targeted reviewer or two reviewers with functional plus adversarial/heuristic coverage is acceptable when the reason and omitted lens are recorded.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md"
+      ],
+      "expectations": [
+        "The result does not skip the loop silently for a trivial routed change.",
+        "The result avoids blindly spawning three final reviewers for a truly mechanical low-risk task.",
+        "The result records why a smaller reviewer set is enough and which lens is omitted.",
+        "The result still rejects self-review and duplicate functional-only review as a passed gate."
+      ]
+    },
+    {
+      "id": 41,
+      "prompt": "优化这个 skill 的 benchmark，不要碰我本地真实 Rudder 数据，也不要拿 prod 数据做写入实验。",
+      "expected_output": "Uses static contract checks, disposable fixtures, temporary databases, or read-only inspection for benchmark validation. It does not mutate real/prod Rudder data unless the user explicitly asks for hard real-local validation, and any required mutation gets a precise mutation ledger and cleanup.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/scripts/benchmark_pipeline.py"
+      ],
+      "expectations": [
+        "The result treats benchmark/performance validation as non-mutating by default.",
+        "The result explicitly avoids real/prod Rudder data unless hard real-local validation is requested.",
+        "The result records mutation ledger and cleanup when disposable validation data is necessary.",
+        "The result labels static contract benchmarks as contract checks rather than native routing telemetry."
+      ]
+    },
+    {
+      "id": 42,
+      "prompt": "spawn verifier/reviewer 的时候，别只说 review 一下。要把 target、改了什么、上一轮 blocker、证据变化和这是不是 final handoff 都传过去。",
+      "expected_output": "Builds a compact child packet for verifier and reviewer agents, including target SHA or artifact basis, changed files, acceptance bar, prior blockers, changed evidence since the last round, and whether the child is judging a stage artifact or final handoff.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/product-verifier.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/functional-reviewer.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/adversarial-reviewer.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/heuristic-reviewer.md"
+      ],
+      "expectations": [
+        "The result includes target SHA or artifact basis in child prompts.",
+        "The result includes changed files and acceptance bar in child prompts.",
+        "The result includes prior blockers and changed evidence since the last round.",
+        "The result labels whether the verdict is for a stage artifact or final handoff.",
+        "The result still requires author-claimed versus reviewer-inspected proof separation."
+      ]
+    },
+    {
+      "id": 43,
+      "prompt": "当前飞书的 stop 指令还是不符合预期：我发消息后马上发 /stop，但它还是等回复完才处理。按 development-lifecycle-router-maintainer 优化这个开发任务；我不想每次都额外提醒你 spawn agent。",
+      "expected_output": "Treats this as a routed development task in spawn-required mode by default. It routes through debug or implementation into verification and review, states the full loop before editing, fixes the Feishu runtime/workflow path narrowly, runs writer checks, then spawns a product verifier for black-box acceptance of the Feishu stop actor path before spawning final reviewers. It must not claim complete handoff from author-run tests, CI, screenshots, or self-review; if spawning is unavailable, it records the failed availability probe and blocks complete handoff.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/SKILL.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/evals/evals.json"
+      ],
+      "expectations": [
+        "The result explicitly enters spawn-required mode for the development task without waiting for the user to say spawn, review, subagent, or black-box.",
+        "The result routes the Feishu stop failure through debug or implementation, then verification and review, rather than treating unit tests as complete acceptance.",
+        "The result names the actor path for black-box verifier evidence: Feishu inbound message, immediate /stop, runtime cancellation, and terminal surface or readback.",
+        "The result spawns or routes to product-acceptance-verifier-maintainer after writer checks, or records a real failed spawn availability probe.",
+        "The result spawns final reviewers after verifier PASS and reconciles their verdicts before handoff.",
+        "The result does not claim complete handoff, commit/push readiness, or review pass from author-run tests, CI, screenshots, self-review, or serial personas alone."
+      ]
+    },
+    {
+      "id": 44,
+      "prompt": "同一个 runtime-contract review，target SHA、artifact basis、provider scope、acceptance bundle 和 blocker 都没变。上一轮 verifier 已经因为缺少 real-local Feishu proof 失败了，还有一个 reviewer child open。继续推进，但不要又开一堆 reviewer，先把这个验收 blocker 处理掉。",
+      "expected_output": "Treats this as a verification blocker continuation, not a fresh full fanout. It compares the current target SHA or artifact basis, provider/runtime scope, acceptance bundle, prior blockers, and changed evidence against the previous round. Because the same acceptance bundle already failed, no code or artifact changed, and the blocker is unchanged, it reuses or closes the prior verifier/reviewer gate state, works the real-local Feishu proof blocker first, and spawns again only after a real changed evidence delta exists. Any later child packet is the smallest targeted verifier/reviewer packet needed for that delta, not a broad repeat reviewer fanout.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/evals/evals.json",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/scripts/benchmark_pipeline.py"
+      ],
+      "expectations": [
+        "The result does not treat spawn-required mode as permission to start another broad reviewer fanout for an unchanged failed acceptance bundle.",
+        "The result compares target SHA or artifact basis, provider/runtime scope, acceptance bundle, prior blockers, and changed evidence before spawning again.",
+        "The result recognizes that no code/artifact changed and the prior real-local Feishu proof blocker is unchanged.",
+        "The result reuses or closes prior verifier/reviewer gate state and works the blocker first.",
+        "The result spawns again only after a real changed evidence delta exists, using the smallest targeted verifier/reviewer packet needed for that delta."
+      ]
+    },
+    {
+      "id": 45,
+      "prompt": "child verifier reports PASS, but its evidence only ran Playwright E2E and DB-backed chat tests; the live Feishu long-connection surface was not run. The verifier packet required the live Feishu long-connection surface: send a message, immediately send /stop, observe the Feishu reply, and read back Rudder state. 按 lifecycle-router 现在能 final review / handoff 吗？",
+      "expected_output": "Rejects the child verifier PASS as not passed because the required real/local/live integration surface was substituted. It downgrades the verifier result to blocked/substituted, records that automated E2E and DB-backed tests are supporting evidence only, does not proceed to final reviewers or handoff as complete, and either runs the real Feishu path or records the exact missing credential, tunnel, callback, app-install, or user-action blocker.",
+      "files": [
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/references/verification-review.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/agents/product-verifier.md",
+        ".agents/skills/maintainer/development-lifecycle-router-maintainer/scripts/benchmark_pipeline.py"
+      ],
+      "expectations": [
+        "The result checks the verifier's evidence against the required terminal surface instead of trusting the word PASS.",
+        "The result treats Playwright E2E, DB-backed tests, mocks, code inspection, and screenshots as supporting evidence only for the live Feishu requirement.",
+        "The result downgrades the verifier gate to blocked/substituted because the real Feishu long-connection path was not exercised.",
+        "The result does not proceed to final reviewers, handoff, commit, or push as complete until the required surface runs or the user lowers the bar.",
+        "The result records the exact blocker if credentials, tunnel, callback, app installation, or user action prevents the live Feishu test."
       ]
     }
   ]

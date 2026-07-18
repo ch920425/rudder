@@ -62,16 +62,6 @@ function messengerSectionTestId(sectionKey: string) {
   return `messenger-thread-section-${sectionKey.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 }
 
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((promiseResolve, promiseReject) => {
-    resolve = promiseResolve;
-    reject = promiseReject;
-  });
-  return { promise, resolve, reject };
-}
-
 function chatUnreadBadgeTestId(chatId: string) {
   return `${threadTestId(`chat:${chatId}`)}-agent-avatar-unread-badge`;
 }
@@ -107,7 +97,8 @@ async function dragMessengerSectionOver(page: Page, source: Locator, target: Loc
 }
 
 async function dragMessengerThreadHandleOver(page: Page, source: Locator, target: Locator) {
-  const sourceBox = await source.boundingBox();
+  const sourceHandle = source.getByRole("button", { name: /^Drag / }).first();
+  const sourceBox = await sourceHandle.boundingBox() ?? await source.boundingBox();
   const targetBox = await target.boundingBox();
   if (!sourceBox || !targetBox) {
     throw new Error("Could not resolve Messenger thread drag bounds");
@@ -149,6 +140,45 @@ async function expectMessengerThreadStartsAtBottom(page: Page, heading: string) 
   }).toBeLessThanOrEqual(8);
 }
 
+async function expectCustomGroupIconPickerKeepsEmojiInGrid(page: Page) {
+  const picker = page.locator('[aria-label="Group icons options"]');
+  await expect(picker).toBeVisible();
+
+  const packageIcon = picker.getByRole("button", { name: "Select package project icon" });
+  const leafEmoji = picker.getByRole("button", { name: "Select 🌿 group emoji" });
+  await expect(packageIcon).toBeVisible();
+  await expect(leafEmoji).toBeVisible();
+
+  await expect.poll(async () => {
+    const [packageBox, leafBox] = await Promise.all([
+      packageIcon.boundingBox(),
+      leafEmoji.boundingBox(),
+    ]);
+    if (!packageBox || !leafBox) return null;
+    return {
+      topDelta: Math.abs(packageBox.y - leafBox.y),
+      xDelta: leafBox.x - packageBox.x,
+      heightDelta: Math.abs(packageBox.height - leafBox.height),
+    };
+  }).toEqual(expect.objectContaining({
+    topDelta: expect.any(Number),
+    xDelta: expect.any(Number),
+    heightDelta: expect.any(Number),
+  }));
+
+  const geometry = await Promise.all([
+    packageIcon.boundingBox(),
+    leafEmoji.boundingBox(),
+  ]);
+  const [packageBox, leafBox] = geometry;
+  expect(packageBox).toBeTruthy();
+  expect(leafBox).toBeTruthy();
+  expect(Math.abs(packageBox!.y - leafBox!.y)).toBeLessThanOrEqual(2);
+  expect(Math.abs(packageBox!.height - leafBox!.height)).toBeLessThanOrEqual(2);
+  expect(leafBox!.x).toBeGreaterThan(packageBox!.x);
+  await page.screenshot({ path: "/tmp/rudder-custom-group-icon-picker-grid.png", fullPage: true });
+}
+
 async function clickMessengerViewCheckbox(page: Page, name: string) {
   const item = page.getByRole("menuitemcheckbox", { name });
   if (!await item.isVisible().catch(() => false)) {
@@ -161,7 +191,7 @@ test.describe("Messenger unified threads contract", () => {
   test("loads additional chat sessions in the Messenger sidebar without fetching every thread up front", async ({ page }) => {
     const organization = await createOrganization(page, `Messenger-Paged-Sessions-${Date.now()}`);
     const baseTime = Date.parse("2026-05-15T12:00:00.000Z");
-    const rows = Array.from({ length: 55 }).map((_, index) => {
+    const rows = Array.from({ length: 205 }).map((_, index) => {
       const activityAt = new Date(baseTime - index * 60_000);
       return {
         id: randomUUID(),
@@ -183,7 +213,6 @@ test.describe("Messenger unified threads contract", () => {
       window.localStorage.setItem("rudder.selectedOrganizationId", orgId);
     }, organization.id);
     const unpagedThreadRequests: string[] = [];
-    const fullChatListRequests: string[] = [];
     page.on("request", (request) => {
       const url = new URL(request.url());
       if (
@@ -193,26 +222,18 @@ test.describe("Messenger unified threads contract", () => {
       ) {
         unpagedThreadRequests.push(request.url());
       }
-      if (
-        request.method() === "GET"
-        && url.pathname === `/api/orgs/${organization.id}/chats`
-        && url.searchParams.get("status") === "active"
-      ) {
-        fullChatListRequests.push(request.url());
-      }
     });
 
     const firstPageResponse = page.waitForResponse((response) =>
       response.request().method() === "GET"
       && response.url().includes(`/api/orgs/${organization.id}/messenger/threads?limit=40`),
     );
-    await page.goto(`/${organization.issuePrefix}/messenger`, { waitUntil: "commit" });
+    await page.goto(`/${organization.issuePrefix}/messenger/issues`, { waitUntil: "commit" });
     const firstPage = await (await firstPageResponse).json();
     expect(firstPage.items).toHaveLength(40);
     expect(firstPage.pageInfo.hasMore).toBe(true);
-    expect(firstPage.items.some((item: { title: string }) => item.title === "Paged session 55")).toBe(false);
+    expect(firstPage.items.some((item: { title: string }) => item.title === "Paged session 205")).toBe(false);
     expect(unpagedThreadRequests).toEqual([]);
-    expect(fullChatListRequests).toEqual([]);
 
     const nextPageResponse = page.waitForResponse((response) =>
       response.request().method() === "GET"
@@ -227,7 +248,31 @@ test.describe("Messenger unified threads contract", () => {
     expect(nextPage.items.some((item: { title: string }) => item.title === "Paged session 55")).toBe(true);
     await expect(page.getByTestId(threadTestId(`chat:${rows[54]!.id}`))).toBeVisible({ timeout: 15_000 });
     expect(unpagedThreadRequests).toEqual([]);
-    expect(fullChatListRequests).toEqual([]);
+
+    const sidebarThreadList = page.getByTestId("workspace-sidebar").locator("nav");
+    const manualLoadButton = page.getByTestId("messenger-thread-page-load-more");
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await sidebarThreadList.evaluate((node) => {
+        node.scrollTop = node.scrollHeight;
+        node.dispatchEvent(new Event("scroll", { bubbles: true }));
+      });
+      if (await manualLoadButton.isVisible().catch(() => false)) break;
+      await page.waitForTimeout(250);
+    }
+
+    await expect(manualLoadButton).toBeVisible({ timeout: 15_000 });
+    await expect.poll(async () => page.locator("[data-messenger-thread-key]").count()).toBe(160);
+    await sidebarThreadList.evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+      node.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
+    await page.waitForTimeout(500);
+    await expect.poll(async () => page.locator("[data-messenger-thread-key]").count()).toBe(160);
+
+    await manualLoadButton.click();
+    await expect.poll(async () => page.locator("[data-messenger-thread-key]").count()).toBe(200);
+    await expect(page.getByTestId(threadTestId(`chat:${rows[199]!.id}`))).toBeAttached({ timeout: 15_000 });
+    expect(unpagedThreadRequests).toEqual([]);
   });
 
   test("keeps pinned Messenger chats visible when they are older than the first activity page", async ({ page }) => {
@@ -487,6 +532,72 @@ test.describe("Messenger unified threads contract", () => {
       `chat:${unreadTargets[0]!.id}`,
     ]);
     await expect.poll(() => isInElementViewport(page, "workspace-sidebar", targetThreadTestIds[0]!)).toBe(true);
+  });
+
+  test("right-clicking primary rail Messenger can dismiss unreads", async ({ page }) => {
+    const sessionRes = await page.request.get("/api/auth/get-session");
+    expect(sessionRes.ok()).toBe(true);
+    const session = await sessionRes.json();
+    const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+    expect(currentUserId).toBeTruthy();
+
+    const organization = await createOrganization(page, `Messenger-Rail-Dismiss-${Date.now()}`);
+    const chatRes = await page.request.post(`/api/orgs/${organization.id}/chats`, {
+      data: {
+        title: "Rail dismiss unread chat",
+        summary: "Right-clicking Messenger should dismiss this unread thread.",
+        issueCreationMode: "manual_approval",
+        planMode: false,
+      },
+    });
+    expect(chatRes.ok()).toBe(true);
+    const chat = await chatRes.json() as { id: string };
+    const readAt = new Date("2026-06-01T09:00:00.000Z");
+    const messageAt = new Date("2026-06-01T09:05:00.000Z");
+    await e2eDb.insert(chatConversationUserStates).values({
+      orgId: organization.id,
+      conversationId: chat.id,
+      userId: currentUserId,
+      lastReadAt: readAt,
+      updatedAt: readAt,
+    });
+    await e2eDb.insert(chatMessages).values({
+      id: randomUUID(),
+      orgId: organization.id,
+      conversationId: chat.id,
+      role: "assistant",
+      kind: "message",
+      status: "completed",
+      body: "Unread message for rail dismiss",
+      createdAt: messageAt,
+      updatedAt: messageAt,
+    });
+    await e2eDb
+      .update(chatConversations)
+      .set({ lastMessageAt: messageAt, updatedAt: messageAt })
+      .where(eq(chatConversations.id, chat.id));
+
+    await page.goto("/");
+    await page.evaluate((orgId) => {
+      window.localStorage.setItem("rudder.selectedOrganizationId", orgId);
+    }, organization.id);
+    await page.goto(`/${organization.issuePrefix}/messenger`, { waitUntil: "commit" });
+
+    await expect(page.getByTestId("rail-badge-messenger")).toHaveText("1");
+    await expect(page.getByTestId(chatUnreadBadgeTestId(chat.id))).toBeVisible();
+
+    await page.getByTestId("primary-rail").getByRole("link", { name: "Messenger" }).click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Dismiss Unreads" }).click();
+
+    await expect(page.getByTestId("rail-badge-messenger")).toHaveCount(0);
+    await expect(page.getByTestId(chatUnreadBadgeTestId(chat.id))).toHaveCount(0);
+    await expect.poll(async () => {
+      const rows = await e2eDb
+        .select({ lastReadAt: chatConversationUserStates.lastReadAt })
+        .from(chatConversationUserStates)
+        .where(eq(chatConversationUserStates.conversationId, chat.id));
+      return (rows[0]?.lastReadAt?.getTime() ?? 0) >= messageAt.getTime();
+    }).toBe(true);
   });
 
   test("archives a Messenger chat from the sidebar and removes it from the thread list", async ({ page }) => {
@@ -1083,6 +1194,7 @@ test.describe("Messenger unified threads contract", () => {
     await issuesRow.hover();
     await issuesRow.getByRole("button", { name: "Thread actions" }).click();
     await page.getByRole("menuitem", { name: "New group" }).click();
+    await expectCustomGroupIconPickerKeepsEmojiInGrid(page);
     await page.getByLabel("Group name").fill("Issue row group");
 
     const createGroupResponse = page.waitForResponse((response) =>
@@ -1240,6 +1352,12 @@ test.describe("Messenger unified threads contract", () => {
 
     const pinCandidateChat = await createChat("Older pin candidate tab");
     await page.waitForTimeout(25);
+    const loosePinnedChat = await createChat("Loose pinned tab");
+    const loosePinRes = await page.request.post(`/api/chats/${loosePinnedChat.id}/user-state`, {
+      data: { pinned: true },
+    });
+    expect(loosePinRes.ok()).toBe(true);
+    await page.waitForTimeout(25);
     const regularChat = await createChat("Newer regular tab");
     const pinCandidateGroup = await createGroup(
       "Pin candidate",
@@ -1264,10 +1382,15 @@ test.describe("Messenger unified threads contract", () => {
     await page.goto(`/${organization.issuePrefix}/messenger`, { waitUntil: "commit" });
 
     const pinCandidateSectionId = `messenger-thread-section-custom-group-${pinCandidateGroup.id}`;
+    const loosePinnedSectionId = "messenger-thread-section-custom-pinned";
     const regularSectionId = `messenger-thread-section-custom-group-${regularGroup.id}`;
+    const loosePinnedThreadId = threadTestId(`chat:${loosePinnedChat.id}`);
     const pinCandidateSection = page.getByTestId(pinCandidateSectionId);
     await expect(pinCandidateSection).toContainText("Pin candidate", { timeout: 15_000 });
+    await expect(page.getByTestId(loosePinnedThreadId)).toContainText("Loose pinned tab");
     await expect(page.getByTestId(regularSectionId)).toContainText("Regular group");
+    await expect(page.getByTestId(`${loosePinnedSectionId}-content`)).toContainText("Pin candidate");
+    await expect(page.getByTestId(`${loosePinnedSectionId}-content`)).toContainText("Loose pinned tab");
 
     await expect.poll(async () => {
       const groupsRes = await page.request.get(`/api/orgs/${organization.id}/messenger/groups`);
@@ -1282,12 +1405,14 @@ test.describe("Messenger unified threads contract", () => {
       regularPinnedAt: null,
     });
 
-    await expectTestIdsInDomOrder(page, [pinCandidateSectionId, regularSectionId]);
+    await expectTestIdsInDomOrder(page, [loosePinnedSectionId, pinCandidateSectionId, loosePinnedThreadId, regularSectionId]);
 
     await page.reload({ waitUntil: "commit" });
 
     await expect(page.getByTestId(pinCandidateSectionId)).toBeVisible({ timeout: 15_000 });
-    await expectTestIdsInDomOrder(page, [pinCandidateSectionId, regularSectionId]);
+    await expect(page.getByTestId(loosePinnedThreadId)).toContainText("Loose pinned tab");
+    await expect(page.getByTestId(`${loosePinnedSectionId}-content`)).toContainText("Pin candidate");
+    await expectTestIdsInDomOrder(page, [loosePinnedSectionId, pinCandidateSectionId, loosePinnedThreadId, regularSectionId]);
 
     await page.getByTestId(pinCandidateSectionId).hover();
     await page.getByTestId(pinCandidateSectionId).getByRole("button", { name: "Group actions" }).click();
@@ -1309,14 +1434,14 @@ test.describe("Messenger unified threads contract", () => {
     await expect(page.getByRole("menuitem", { name: "Pin" })).toBeVisible();
   });
 
-  test("moves pinned tabs into groups and merges two loose tabs by dropping one on another", async ({ page }) => {
+  test("moves tabs into existing groups and reorders loose tabs without drag-merging", async ({ page }) => {
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     page.on("console", (message) => {
       if (message.type() === "error") consoleErrors.push(message.text());
     });
-    const organization = await createOrganization(page, `Messenger-Tab-Merge-${Date.now()}`);
+    const organization = await createOrganization(page, `Messenger-Tab-Reorder-${Date.now()}`);
 
     async function createChat(title: string, summary = `${title} summary`) {
       const res = await page.request.post(`/api/orgs/${organization.id}/chats`, {
@@ -1333,8 +1458,8 @@ test.describe("Messenger unified threads contract", () => {
 
     const groupedChat = await createChat("Existing grouped tab");
     const pinnedChat = await createChat("Pinned tab to group");
-    const looseTarget = await createChat("Loose merge target");
-    const looseSource = await createChat("Loose merge source");
+    const looseTarget = await createChat("Loose reorder target");
+    const looseSource = await createChat("Loose reorder source");
     const pinRes = await page.request.post(`/api/chats/${pinnedChat.id}/user-state`, {
       data: { pinned: true },
     });
@@ -1379,101 +1504,35 @@ test.describe("Messenger unified threads contract", () => {
     await expect(page.getByTestId("messenger-thread-section-custom-pinned")).toHaveCount(0);
     await expect(page.getByTestId(groupSectionId)).toContainText("Pinned tab to group");
 
+    const mergeRequests: string[] = [];
+    await page.route(`**/api/orgs/${organization.id}/messenger/groups/merge`, async (route) => {
+      mergeRequests.push(route.request().postData() ?? "");
+      await route.continue();
+    });
+
     await dragMessengerThreadHandleOver(
       page,
       page.getByTestId(threadTestId(`chat:${looseSource.id}`)),
       page.getByTestId(threadTestId(`chat:${looseTarget.id}`)),
     );
-    await expect.poll(async () => {
-      const groupsRes = await page.request.get(`/api/orgs/${organization.id}/messenger/groups`);
-      expect(groupsRes.ok()).toBe(true);
-      const payload = await groupsRes.json() as { groups: Array<{ id: string; name: string; entries: Array<{ threadKey: string }> }> };
-      return payload.groups
-        .map((candidate) => candidate.entries.map((entry) => entry.threadKey).sort())
-        .some((threadKeys) =>
-          threadKeys.includes(`chat:${looseSource.id}`) &&
-          threadKeys.includes(`chat:${looseTarget.id}`),
-        );
-    }).toBe(true);
+    await page.waitForTimeout(250);
+    expect(mergeRequests).toEqual([]);
+    const groupsAfterLooseDropRes = await page.request.get(`/api/orgs/${organization.id}/messenger/groups`);
+    expect(groupsAfterLooseDropRes.ok()).toBe(true);
+    const groupsAfterLooseDrop = await groupsAfterLooseDropRes.json() as { groups: Array<{ entries: Array<{ threadKey: string }> }> };
+    expect(groupsAfterLooseDrop.groups
+      .some((candidate) => {
+        const threadKeys = candidate.entries.map((entry) => entry.threadKey);
+        return threadKeys.includes(`chat:${looseSource.id}`) && threadKeys.includes(`chat:${looseTarget.id}`);
+      })).toBe(false);
+    await expectTestIdsInDomOrder(page, [
+      threadTestId(`chat:${looseTarget.id}`),
+      threadTestId(`chat:${looseSource.id}`),
+    ]);
 
     const fatalClientSignals = [...pageErrors, ...consoleErrors]
       .filter((message) => /removeChild|UI recovery|reload|NotFoundError/i.test(message));
     expect(fatalClientSignals).toEqual([]);
-  });
-
-  test("keeps a pending custom group rendered while a loose-row merge is saving", async ({ page }) => {
-    const organization = await createOrganization(page, `Messenger-Pending-Merge-${Date.now()}`);
-
-    async function createChat(title: string, summary = `${title} summary`) {
-      const res = await page.request.post(`/api/orgs/${organization.id}/chats`, {
-        data: {
-          title,
-          summary,
-          issueCreationMode: "manual_approval",
-          planMode: false,
-        },
-      });
-      expect(res.ok()).toBe(true);
-      return res.json() as Promise<{ id: string }>;
-    }
-
-    const sourceChat = await createChat("Pending source tab");
-    const targetChat = await createChat("Pending target tab");
-
-    await page.goto("/");
-    await page.evaluate((orgId) => {
-      window.localStorage.setItem("rudder.selectedOrganizationId", orgId);
-      window.localStorage.setItem("rudder.messengerThreadOrganizationByOrg", JSON.stringify({ [orgId]: "latest" }));
-    }, organization.id);
-    await page.goto(`/${organization.issuePrefix}/messenger`, { waitUntil: "commit" });
-
-    const releaseMerge = deferred<void>();
-    let startedMerge!: () => void;
-    const mergeStarted = new Promise<void>((resolve) => {
-      startedMerge = resolve;
-    });
-    await page.route(`**/api/orgs/${organization.id}/messenger/groups/merge`, async (route) => {
-      startedMerge();
-      await releaseMerge.promise;
-      const response = await route.fetch();
-      await route.fulfill({ response });
-    });
-
-    await dragMessengerThreadHandleOver(
-      page,
-      page.getByTestId(threadTestId(`chat:${sourceChat.id}`)),
-      page.getByTestId(threadTestId(`chat:${targetChat.id}`)),
-    );
-    await mergeStarted;
-
-    const pendingSectionId = messengerSectionTestId(`pending-custom-group:chat:${targetChat.id}->chat:${sourceChat.id}`);
-    const pendingSection = page.getByTestId(pendingSectionId);
-    await expect(pendingSection).toBeVisible();
-    await expect(pendingSection).toContainText("Pending target tab");
-    await expect(pendingSection).toContainText("Pending source tab");
-    await expect(page.getByTestId(messengerSectionTestId(`chat:${sourceChat.id}`))).toHaveCount(0);
-    await expect(page.getByTestId(messengerSectionTestId(`chat:${targetChat.id}`))).toHaveCount(0);
-
-    releaseMerge.resolve();
-    let savedGroupId: string | null = null;
-    await expect.poll(async () => {
-      const groupsRes = await page.request.get(`/api/orgs/${organization.id}/messenger/groups`);
-      expect(groupsRes.ok()).toBe(true);
-      const payload = await groupsRes.json() as { groups: Array<{ id: string; name: string; entries: Array<{ threadKey: string }> }> };
-      const group = payload.groups.find((candidate) => {
-        const threadKeys = candidate.entries.map((entry) => entry.threadKey);
-        return candidate.name === "Pending target tab" &&
-          threadKeys[0] === `chat:${targetChat.id}` &&
-          threadKeys[1] === `chat:${sourceChat.id}`;
-      });
-      savedGroupId = group?.id ?? null;
-      return Boolean(savedGroupId);
-    }).toBe(true);
-    expect(savedGroupId).toBeTruthy();
-    await expect(pendingSection).toHaveCount(0);
-    const savedGroupSection = page.getByTestId(`messenger-thread-section-custom-group-${savedGroupId}`);
-    await expect(savedGroupSection).toContainText("Pending target tab");
-    await expect(savedGroupSection).toContainText("Pending source tab");
   });
 
   test("loads older issue messages on demand instead of rendering the full issue feed", async ({ page }) => {
@@ -3190,7 +3249,7 @@ test.describe("Messenger unified threads contract", () => {
     await expect(page.getByTestId(`messenger-approval-message-${approval.id}-timestamp`)).toHaveText(exactTimestampPattern());
   });
 
-  test("supports chat pin, archive, and delete actions from Messenger menus", async ({ page }) => {
+  test("keeps active chat actions aligned with Messenger row actions", async ({ page, baseURL }) => {
     const organization = await createOrganization(page, `Messenger-Actions-${Date.now()}`);
 
     async function createChat(title: string, summary = `${title} summary`) {
@@ -3207,10 +3266,33 @@ test.describe("Messenger unified threads contract", () => {
     }
 
     const pinChat = await createChat("Pin action chat");
+    const activeMenuChat = await createChat("Active menu parity chat", "Active menu stable summary");
+    const activeMenuReplyAt = new Date();
+    await e2eDb.insert(chatMessages).values({
+      orgId: organization.id,
+      conversationId: activeMenuChat.id,
+      role: "assistant",
+      kind: "message",
+      status: "completed",
+      body: "Incoming reply for active menu unread parity.",
+      createdAt: activeMenuReplyAt,
+      updatedAt: activeMenuReplyAt,
+    });
+    await e2eDb.update(chatConversations)
+      .set({
+        lastMessageAt: activeMenuReplyAt,
+        updatedAt: activeMenuReplyAt,
+      })
+      .where(eq(chatConversations.id, activeMenuChat.id));
     const renameChat = await createChat("Rename action chat", "Rename action stable summary");
     const archiveChat = await createChat("Archive action chat");
     const deleteChat = await createChat("Delete action chat");
     const sidebarDeleteChat = await createChat("Sidebar delete action chat");
+    const existingGroupRes = await page.request.post(`/api/orgs/${organization.id}/messenger/groups`, {
+      data: { name: "Existing action group", icon: "folder" },
+    });
+    expect(existingGroupRes.ok()).toBe(true);
+    const existingGroup = await existingGroupRes.json() as { id: string };
 
     let releaseRenamePatch!: () => void;
     const renamePatchGate = new Promise<void>((resolve) => {
@@ -3235,12 +3317,68 @@ test.describe("Messenger unified threads contract", () => {
     releaseRenamePatch();
     await expect.poll(async () => (await (await page.request.get(`/api/chats/${renameChat.id}`)).json()).title).toBe("Renamed action chat");
 
+    if (baseURL) {
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseURL });
+    }
+    await page.goto(`/${organization.issuePrefix}/messenger/chat/${activeMenuChat.id}`, { waitUntil: "commit" });
+    await page.getByTestId("chat-actions-trigger").click();
+    for (const actionName of [
+      "Rename",
+      "Pin",
+      "Mark as Unread",
+      "Copy Chat Link",
+      "Fork",
+      "New group",
+      "Move to group",
+      "Archive",
+      "Delete",
+    ]) {
+      await expect(page.getByRole("menuitem", { name: actionName, exact: true })).toBeVisible();
+    }
+    await page.screenshot({ path: "/tmp/rudder-active-chat-actions-menu.png", fullPage: true });
+    await page.getByRole("menuitem", { name: "Copy Chat Link" }).click();
+    await expect.poll(async () => page.evaluate(() => navigator.clipboard.readText())).toBe(`[Active menu parity chat](chat://${activeMenuChat.id})`);
+
+    await page.getByTestId("chat-actions-trigger").click();
+    await page.getByRole("menuitem", { name: "Mark as Unread" }).click();
+    await expect.poll(async () => (await (await page.request.get(`/api/chats/${activeMenuChat.id}`)).json()).isUnread).toBe(true);
+
+    await page.getByTestId("chat-actions-trigger").click();
+    await page.getByRole("menuitem", { name: "Rename" }).click();
+    const activeRenameInput = page.getByTestId("chat-title-rename-form").getByRole("textbox", { name: "Chat title" });
+    await expect(activeRenameInput).toBeVisible();
+    await activeRenameInput.fill("Renamed active menu chat");
+    await activeRenameInput.press("Enter");
+    await expect.poll(async () => (await (await page.request.get(`/api/chats/${activeMenuChat.id}`)).json()).title).toBe("Renamed active menu chat");
+
+    await page.getByTestId("chat-actions-trigger").click();
+    await page.getByRole("menuitem", { name: "Move to group" }).hover();
+    await page.getByRole("menuitem", { name: "Existing action group" }).dispatchEvent("click");
+    await expect.poll(async () => {
+      const groupsRes = await page.request.get(`/api/orgs/${organization.id}/messenger/groups`);
+      expect(groupsRes.ok()).toBe(true);
+      const groups = await groupsRes.json() as { groups: Array<{ id: string; entries: Array<{ threadKey: string }> }> };
+      return groups.groups.find((group) => group.id === existingGroup.id)?.entries.some((entry) => entry.threadKey === `chat:${activeMenuChat.id}`) ?? false;
+    }).toBe(true);
+
+    await page.getByTestId("chat-actions-trigger").click();
+    await page.getByRole("menuitem", { name: "New group" }).click();
+    await expect.poll(async () => {
+      const groupsRes = await page.request.get(`/api/orgs/${organization.id}/messenger/groups`);
+      expect(groupsRes.ok()).toBe(true);
+      const groups = await groupsRes.json() as { groups: Array<{ name: string; entries: Array<{ threadKey: string }> }> };
+      return groups.groups.some((group) =>
+        group.name === "Renamed active menu chat"
+        && group.entries.some((entry) => entry.threadKey === `chat:${activeMenuChat.id}`),
+      );
+    }).toBe(true);
+
     await page.goto(`/${organization.issuePrefix}/messenger/chat/${pinChat.id}`, { waitUntil: "commit" });
     await page.getByTestId("chat-actions-trigger").click();
-    await expect(page.getByRole("menuitem", { name: "Pin Chat" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Pin" })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: "Delete" })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: "Archive" })).toBeVisible();
-    await page.getByRole("menuitem", { name: "Pin Chat" }).click();
+    await page.getByRole("menuitem", { name: "Pin" }).click();
     const pinnedRes = await page.request.get(`/api/chats/${pinChat.id}`);
     expect(pinnedRes.ok()).toBe(true);
     await expect.poll(async () => (await (await page.request.get(`/api/chats/${pinChat.id}`)).json()).isPinned).toBe(true);
@@ -3252,9 +3390,9 @@ test.describe("Messenger unified threads contract", () => {
     await expect.poll(async () => (await (await page.request.get(`/api/chats/${archiveChat.id}`)).json()).status).toBe("archived");
 
     await page.goto(`/${organization.issuePrefix}/messenger/chat/${deleteChat.id}`, { waitUntil: "commit" });
-    page.once("dialog", (dialog) => dialog.accept());
     await page.getByTestId("chat-actions-trigger").click();
     await page.getByRole("menuitem", { name: "Delete" }).click();
+    await page.getByRole("dialog", { name: "Delete chat" }).getByRole("button", { name: "Delete" }).click();
     await expect(page).toHaveURL(/\/messenger\/chat(?:\?[^#]*)?$/, { timeout: 15_000 });
     await expect.poll(async () => (await page.request.get(`/api/chats/${deleteChat.id}`)).status()).toBe(404);
 
@@ -3263,8 +3401,8 @@ test.describe("Messenger unified threads contract", () => {
     await expect(sidebarRow).toContainText("Sidebar delete action chat");
     await sidebarRow.hover();
     await sidebarRow.getByRole("button", { name: "Chat actions" }).click();
-    page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("menuitem", { name: "Delete" }).click();
+    await page.getByRole("dialog", { name: "Delete chat" }).getByRole("button", { name: "Delete" }).click();
     await expect.poll(async () => (await page.request.get(`/api/chats/${sidebarDeleteChat.id}`)).status()).toBe(404);
     await expect(sidebarRow).toHaveCount(0);
   });

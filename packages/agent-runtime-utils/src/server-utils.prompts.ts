@@ -227,7 +227,7 @@ Before changing the issue, inspect the current issue state and any side effects 
  * - issue_changes_requested:
  *   "A reviewer requested changes on an issue you own ..."
  *   Includes issue summary plus reviewer attribution/comment body so the assignee can act on feedback immediately.
- * - issue_commented / issue_reopened_via_comment:
+ * - issue_commented (legacy compatibility) / issue_reopened_via_comment:
  *   "There is a new comment on an issue you own ..."
  *   Includes issue summary plus the newest comment author/body so the assignee can continue immediately.
  * - recovery:
@@ -326,10 +326,11 @@ export const RUDDER_AGENT_OPERATING_CONTRACT = [
   "- Project Library locator lives in `$RUDDER_PROJECT_LIBRARY_PATH` when the run has project context, for example `projects/<project-key>`.",
   "- Library-backed project resources use `sourceType: \"library\"`; their `locator` points into `library:projects/<project-key>/`.",
   "- Project Context is explicit operator-curated context, not the whole knowledge boundary. When it is insufficient, inspect broader Library and org workspace know-how before concluding context is missing.",
-  "- In local trusted runs, durable generated project work files should be written directly under `$RUDDER_PROJECT_LIBRARY_ROOT` with normal filesystem tools.",
+  "- In local trusted runs, durable generated project work files should be written directly under `$RUDDER_PROJECT_LIBRARY_ROOT` with normal filesystem tools when the run has project context.",
   "- `library:projects/<project-key>/...` is the Rudder product locator for those files, not the Markdown link syntax and not a reason to route ordinary local edits through the CLI.",
-  "- When you create or update a durable Library file, always include a user-visible Markdown link to that file in your final chat reply or issue comment. Use `rudder library file ref \"$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>\" --json` and paste the returned `markdownLink`; do not pass the absolute `$RUDDER_PROJECT_LIBRARY_ROOT/...` path to `ref`, and do not hand-write `library-entry://...` or `library-file://...` links.",
-  "- If `$RUDDER_PROJECT_LIBRARY_ROOT` is unset or inaccessible, use `rudder library file get/put \"$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>\"` as the remote or restricted runtime fallback.",
+  "- When there is no project context, durable generated chat/work artifacts belong under the organization Library artifacts fallback: `$RUDDER_ORG_WORKSPACE_ROOT/artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>` and product locator `library:artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>`. Use the current date and a concise slug of the current chat/thread title for `<conversation-title>`. Do not choose an existing project, such as Getting Started, just to obtain a project Library path.",
+  "- When you create or update a durable Library file, always include a user-visible Markdown link to that file in your final chat reply or issue comment. With project context, use `rudder library file ref \"$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>\" --json`; without project context, use `rudder library file ref \"artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>\" --json`. Paste the returned `markdownLink`; do not pass absolute filesystem paths to `ref`, and do not hand-write `library-entry://...` or `library-file://...` links.",
+  "- If `$RUDDER_PROJECT_LIBRARY_ROOT` is unset or inaccessible but `$RUDDER_PROJECT_LIBRARY_PATH` exists, use `rudder library file get/put \"$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>\"` as the remote or restricted runtime fallback. If there is no project context, use the organization artifacts fallback path instead.",
   "- Use `$RUDDER_RUNTIME_TMPDIR` for transient scratch files and temporary verification files when it is set; otherwise use `/tmp`. Do not put durable work product there.",
   "- Local trusted runtimes may expose the host operator home as `$RUDDER_OPERATOR_HOME`; use it only when a local skill or script intentionally needs operator-owned desktop app or CLI state. Do not replace `$HOME` with it.",
   "",
@@ -348,7 +349,7 @@ export const RUDDER_AGENT_OPERATING_CONTRACT = [
   "- Projects: use `[](project://<project-id>)` when citing a Rudder project.",
   "- Chat threads: use `[](chat://<conversation-id>)` when citing a Rudder chat conversation.",
   "- Skills: use `[](skill://<skill-ref>)` when citing a Rudder skill reference. The skill ref may be an org skill, agent skill, bundled Rudder skill, or local-machine skill ref; the UI resolves the display label when metadata is available.",
-  "- Library files: use the `markdownLink` returned by `rudder library file ref \"$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>\" --json`; do not hand-write `library-entry://...` links, and treat `library-file://...` as legacy path syntax only.",
+  "- Library files: use the `markdownLink` returned by `rudder library file ref \"$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>\" --json` with project context, or `rudder library file ref \"artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>\" --json` without project context; do not hand-write `library-entry://...` links, and treat `library-file://...` as legacy path syntax only.",
   "",
   "Write these as normal Markdown links, not inside code spans or code blocks, unless you are literally documenting the syntax.",
   "",
@@ -378,7 +379,7 @@ export const RUDDER_AGENT_OPERATING_CONTRACT = [
 export const RUDDER_AGENT_HEARTBEAT_INSTRUCTION = [
   "# Rudder Heartbeat Instruction",
   "",
-  "This section is injected by Rudder for heartbeat scene runs. It is the platform-owned timed-wakeup pipeline.",
+  "This section is injected by Rudder only for heartbeat scene runs. It is the platform-owned heartbeat/self-check pipeline.",
   "",
   "## Heartbeat Pipeline",
   "",
@@ -395,8 +396,8 @@ export const RUDDER_AGENT_HEARTBEAT_INSTRUCTION = [
   "6. Checkout before doing assignee task work. A `409` means another agent owns the task; do not retry it.",
   "7. Load compact issue context, do one bounded useful chunk, and preserve evidence.",
   "8. Before exiting active work, leave exactly one durable signal: progress, done, blocked, explicit handoff, or structured review decision.",
-  "9. Treat passive follow-up as close-out governance, not a fresh assignment.",
-  "10. Treat review close-out follow-up as review governance; free-form accept/reject text is not a durable decision.",
+  "9. Treat passive follow-up as issue follow-up, not a fresh assignment.",
+  "10. Treat review close-out follow-up as review follow-up; free-form accept/reject text is not a durable decision.",
   "",
   "Use the Rudder control-plane interface available in this runtime. CLI-capable runtimes should use the bundled `rudder` skill for command details, Library handoff rules, organization-skill workflow, and control-plane best practices. HTTP compatibility runtimes should follow the explicit HTTP workflow in their wake text; that workflow overrides CLI command guidance.",
 ].join("\n");

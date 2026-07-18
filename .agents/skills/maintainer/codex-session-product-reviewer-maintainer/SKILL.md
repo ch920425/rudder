@@ -1,13 +1,6 @@
 ---
 name: codex-session-product-reviewer-maintainer
-description: >
-  Review a local Codex session, task, or commit as a professional product
-  manager and first-principles reviewer. Use when the user gives a Codex
-  session id, asks to review another agent's task, says "PM review",
-  "professional product manager", "first principles", "第一性原理",
-  "作为 reviewer", "review 一下 codex session", or wants a judgment on whether
-  an implemented task solved the right product problem. Pull evidence from
-  local Codex logs and repo artifacts before judging.
+description: "Use when reviewing a local Codex session, task, thread, or commit as a product manager or first-principles reviewer for product correctness, scope, behavior, validation, and whether the task solved the right user problem."
 ---
 
 # Codex Session Product Reviewer Maintainer
@@ -106,8 +99,8 @@ Never start with opinion. Build the evidence packet first.
      runtime changes inside a narrow product/UI fix.
 
 4. Read the relevant product context.
-   - Start with `doc/GOAL.md`, `doc/PRODUCT.md`, `doc/SPEC-implementation.md`,
-     and `doc/DESIGN.md` when the task affects product behavior or UI.
+   - Start with `doc/product/GOAL.md`, `doc/product/PRODUCT.md`, `doc/product/README.md` plus relevant `doc/product/domains/**`,
+     and `doc/engineering/DESIGN.md` when the task affects product behavior or UI.
    - Read the task's plan doc if one exists.
    - For release, desktop, plugin, database, or CLI work, follow the relevant
      AGENTS.md doc route.

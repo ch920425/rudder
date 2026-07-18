@@ -1,15 +1,6 @@
 ---
 name: rudder-desktop-dev-recovery-maintainer
-description: >
-  Diagnose and recover Rudder local Desktop development startup and update
-  failures. Use when `pnpm dev` or the Electron Desktop shell cannot start,
-  the API/UI works but Desktop does not, embedded Postgres or `~/.rudder`
-  instance state is confusing, a Desktop update/install path fails during local
-  validation, a dev startup command is blocked by dirty-WIP compile failures, or
-  a release is blocked by local Desktop dev/runtime breakage. Separates local
-  dev recovery from publishing work, verifies the active runtime, preserves
-  unrelated dirty files, and escalates to release-maintainer only after local
-  Desktop state is understood.
+description: "Use when Rudder local Desktop development, Electron shell, embedded Postgres, ~/.rudder instance state, dev startup, update/install smoke, packaged boot, or release-blocking local Desktop validation fails or needs recovery."
 ---
 
 # Rudder Desktop Dev Recovery Maintainer
@@ -76,8 +67,8 @@ Do not guess from memory when the command can be rerun safely.
 
 Read only the relevant docs and scripts:
 
-- `doc/DEVELOPING.md`
-- `doc/DESKTOP.md`
+- `doc/engineering/DEVELOPING.md`
+- `doc/engineering/DESKTOP.md`
 - `doc/README.md` for navigation when needed
 - `desktop/package.json`
 - root `package.json` scripts

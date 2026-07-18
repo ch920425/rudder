@@ -1,6 +1,6 @@
 ---
 name: agent-work-reviewer-maintainer
-description: Review Rudder agent work. Use for review/第一性原理/PM review of Codex sessions, PRs, commits, UI, releases, regressions, or agent outcomes. Separates author-claimed proof from reviewer-verified proof. For functional or UI reviews, run the real Rudder scenario with Browser or Computer Use when available instead of accepting from diffs.
+description: "Use when reviewing Rudder agent work, Codex sessions, PRs, commits, UI, releases, regressions, proposals, or agent outcomes for product correctness, evidence quality, scope, architecture, and handoff trust."
 ---
 
 # Agent Work Reviewer Maintainer
@@ -12,6 +12,12 @@ The core question is:
 
 > Did the agent solve the right product problem, with the right object model,
 > complete behavior, credible validation, and a clean handoff?
+
+Reviewer is not the same role as verifier. Reviewer may inspect the running
+product when that is needed for judgment, but its durable responsibility is to
+judge the diff, architecture, scope, test strategy, handoff safety, and the
+credibility of acceptance evidence. For black-box acceptance of final product
+behavior, use `product-acceptance-verifier-maintainer`.
 
 Default to Chinese when the user asks in Chinese. Keep the verdict early and
 ground every judgment in evidence.
@@ -133,17 +139,17 @@ when available.
 
 For most Rudder product work, read only the relevant sections of:
 
-- `doc/GOAL.md`
-- `doc/PRODUCT.md`
-- `doc/SPEC-implementation.md`
-- `doc/DESIGN.md` for visible UI and interaction work
+- `doc/product/GOAL.md`
+- `doc/product/PRODUCT.md`
+- `doc/product/README.md` plus relevant `doc/product/domains/**`
+- `doc/engineering/DESIGN.md` for visible UI and interaction work
 - the task's plan doc under `doc/plans/` when one exists
 
 For release/Desktop/package work, also use:
 
-- `doc/RELEASING.md`
-- `doc/PUBLISHING.md`
-- `doc/DESKTOP.md`
+- `doc/engineering/RELEASING.md`
+- `doc/engineering/PUBLISHING.md`
+- `doc/engineering/DESKTOP.md`
 - `.github/workflows/release.yml`
 - `.github/workflows/desktop-release.yml`
 
@@ -297,6 +303,14 @@ scenario verification is skipped or blocked, the verdict should normally be
 `conditional accept` or `needs more evidence`, and the missing interaction must
 be named.
 
+When the work is already in a routed lifecycle that requires acceptance
+verification, do not let reviewer scenario checks replace the verifier gate.
+The review should ask whether a distinct verifier result exists, whether it is
+`PASS`, `FAIL`, or `QUESTION`, and whether the verifier evidence actually
+matches the user's acceptance criteria. A reviewer can reject or qualify weak
+verifier evidence, but should not convert a missing or failing verifier pass
+into final acceptance.
+
 ### 5. Assemble The Review Packet
 
 Before writing the verdict, make the review packet explicit. It should include
@@ -311,6 +325,8 @@ the relevant subset:
 - evidence inspected: files, diffs, logs, screenshots, docs, plans, tests, CI,
   browser/Desktop state, release artifacts, or sub-reviewer notes
 - proof split: author-claimed proof versus reviewer-verified proof
+- verifier status: verifier result, evidence packet, and whether acceptance
+  proof was distinct from code review when required
 - validation status: what passed, what failed, what timed out, what was skipped,
   and what was only inferred
 - product proof status: actor, trigger, system effect, terminal surface, and any
@@ -432,7 +448,7 @@ reviewers or a serial two-role fallback when that distinction affects trust.
 
 ### UI/UX And Design
 
-- Read `doc/DESIGN.md` before judging.
+- Read `doc/engineering/DESIGN.md` before judging.
 - Verify rendered states with Browser, screenshot, Desktop shell evidence, or
   Computer Use against the real packaged app when native behavior matters.
 - For alignment, row rhythm, avatar/text/time centering, truncation, or

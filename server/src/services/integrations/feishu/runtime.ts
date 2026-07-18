@@ -15,6 +15,10 @@ import { logger } from "../../../middleware/logger.js";
 import type { StorageService } from "../../../storage/types.js";
 import { chatAgentRunService } from "../../chat-agent-runs.js";
 import { chatAssistantService, ChatAssistantStreamError } from "../../chat-assistant.js";
+import {
+  claimChatGeneration,
+  setActiveChatGenerationId,
+} from "../../chat-generation-locks.js";
 import { chatService } from "../../chats.js";
 import { secretService } from "../../secrets.js";
 import { createFeishuInboundDispatcherDbDeps } from "./inbound-dispatcher-db.js";
@@ -53,6 +57,35 @@ export interface FeishuOutboundSender {
     chatId: string;
     text: string;
   }): Promise<{ messageId: string | null }>;
+  addReaction?(input: {
+    region: AgentIntegrationProviderRegion;
+    appId: string;
+    appSecret?: string | null;
+    tenantAccessToken?: string | null;
+    messageId: string;
+    emojiType: string;
+  }): Promise<{ reactionId: string | null }>;
+  removeReaction?(input: {
+    region: AgentIntegrationProviderRegion;
+    appId: string;
+    appSecret?: string | null;
+    tenantAccessToken?: string | null;
+    messageId: string;
+    reactionId: string;
+  }): Promise<void>;
+}
+
+export interface FeishuMarkdownCardPayload {
+  config: {
+    wide_screen_mode: boolean;
+  };
+  elements: Array<{
+    tag: "div";
+    text: {
+      tag: "lark_md";
+      content: string;
+    };
+  }>;
 }
 
 export interface FeishuLongConnectionClient {
@@ -106,6 +139,53 @@ function feishuOpenApiBase(region: AgentIntegrationProviderRegion) {
   return region === "lark_global" ? "https://open.larksuite.com" : "https://open.feishu.cn";
 }
 
+export function buildFeishuMarkdownCardPayload(markdown: string): FeishuMarkdownCardPayload {
+  return {
+    config: {
+      wide_screen_mode: true,
+    },
+    elements: [
+      {
+        tag: "div",
+        text: {
+          tag: "lark_md",
+          content: markdown,
+        },
+      },
+    ],
+  };
+}
+
+class FeishuMessageSendError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: number | null,
+    readonly providerMessage: string,
+  ) {
+    super(message);
+    this.name = "FeishuMessageSendError";
+  }
+}
+
+const FEISHU_CARD_PAYLOAD_REJECTION_CODES = new Set([
+  99991663,
+]);
+
+function shouldFallbackToText(error: unknown) {
+  if (!(error instanceof FeishuMessageSendError)) return false;
+  if (error.status === 401 || error.status === 403 || error.status === 429 || error.status >= 500) return false;
+  if (error.code !== null && FEISHU_CARD_PAYLOAD_REJECTION_CODES.has(error.code)) return true;
+  const message = error.providerMessage.toLowerCase();
+  return Boolean(
+    error.status >= 400
+      && /(card|interactive|content|payload|message type|msg_type)/
+        .test(message)
+      && /(invalid|unsupported|malformed|illegal|bad request|rejected)/
+        .test(message),
+  );
+}
+
 async function resolveTenantAccessToken(input: {
   region: AgentIntegrationProviderRegion;
   appId: string;
@@ -133,27 +213,97 @@ async function resolveTenantAccessToken(input: {
 }
 
 export function createFeishuRestOutboundSender(): FeishuOutboundSender {
+  async function sendMessage(input: {
+    region: AgentIntegrationProviderRegion;
+    appId: string;
+    appSecret?: string | null;
+    tenantAccessToken?: string | null;
+    chatId: string;
+    msgType: "interactive" | "text";
+    content: string;
+  }) {
+    const token = await resolveTenantAccessToken(input);
+    const res = await fetch(`${feishuOpenApiBase(input.region)}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receive_id: input.chatId,
+        msg_type: input.msgType,
+        content: input.content,
+      }),
+    });
+    const json = await res.json().catch(() => ({})) as Record<string, unknown>;
+    const data = json.data && typeof json.data === "object" ? json.data as Record<string, unknown> : null;
+    const code = typeof json.code === "number" ? json.code : null;
+    if (!res.ok || (code !== null && code !== 0)) {
+      const providerMessage = firstString(json.msg) ?? res.statusText;
+      throw new FeishuMessageSendError(
+        `Failed to send Feishu message: ${providerMessage}`,
+        res.status,
+        code,
+        providerMessage,
+      );
+    }
+    return { messageId: firstString(data?.message_id) };
+  }
+
   return {
     sendText: async (input) => {
+      try {
+        return await sendMessage({
+          ...input,
+          msgType: "interactive",
+          content: JSON.stringify(buildFeishuMarkdownCardPayload(input.text)),
+        });
+      } catch (error) {
+        if (!shouldFallbackToText(error)) throw error;
+        logger.warn({ err: error, chatId: input.chatId }, "Feishu markdown card rejected; falling back to text message");
+      }
+      return sendMessage({
+        ...input,
+        msgType: "text",
+        content: JSON.stringify({ text: input.text }),
+      });
+    },
+    addReaction: async (input) => {
       const token = await resolveTenantAccessToken(input);
-      const res = await fetch(`${feishuOpenApiBase(input.region)}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+      const res = await fetch(`${feishuOpenApiBase(input.region)}/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          receive_id: input.chatId,
-          msg_type: "text",
-          content: JSON.stringify({ text: input.text }),
+          reaction_type: {
+            emoji_type: input.emojiType,
+          },
         }),
       });
-      const json = await res.json() as Record<string, unknown>;
+      const json = await res.json().catch(() => ({})) as Record<string, unknown>;
       const data = json.data && typeof json.data === "object" ? json.data as Record<string, unknown> : null;
+      const reactionId = firstString(data?.reaction_id)
+        ?? firstString((data?.reaction as Record<string, unknown> | undefined)?.reaction_id);
       if (!res.ok || (typeof json.code === "number" && json.code !== 0)) {
-        throw new Error(`Failed to send Feishu message: ${firstString(json.msg) ?? res.statusText}`);
+        throw new Error(`Failed to add Feishu reaction: ${firstString(json.msg) ?? res.statusText}`);
       }
-      return { messageId: firstString(data?.message_id) };
+      return { reactionId };
+    },
+    removeReaction: async (input) => {
+      const token = await resolveTenantAccessToken(input);
+      const res = await fetch(`${feishuOpenApiBase(input.region)}/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions/${encodeURIComponent(input.reactionId)}`, {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+      });
+      const json = await res.json().catch(() => ({})) as Record<string, unknown>;
+      if (!res.ok || (typeof json.code === "number" && json.code !== 0)) {
+        throw new Error(`Failed to remove Feishu reaction: ${firstString(json.msg) ?? res.statusText}`);
+      }
     },
   };
 }
@@ -281,6 +431,49 @@ function bindingRequiredText() {
   return "Rudder received your message, but your Feishu identity is not bound to this organization yet. Open Rudder and bind this Feishu account before continuing.";
 }
 
+async function withWorkingReaction<T>(
+  sender: FeishuOutboundSender,
+  integration: FeishuRuntimeIntegration,
+  credential: FeishuCredential,
+  event: FeishuInboundMessage,
+  fn: () => Promise<T>,
+) {
+  let reactionId: string | null = null;
+  if (sender.addReaction) {
+    try {
+      const reaction = await sender.addReaction({
+        region: integration.providerRegion,
+        appId: credential.appId ?? integration.externalAppId,
+        appSecret: credential.appSecret,
+        tenantAccessToken: credential.tenantAccessToken,
+        messageId: event.messageId,
+        emojiType: "OnIt",
+      });
+      reactionId = reaction.reactionId;
+    } catch (err) {
+      logger.warn({ err, integrationId: integration.id, messageId: event.messageId }, "Failed to add Feishu working reaction");
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (reactionId && sender.removeReaction) {
+      try {
+        await sender.removeReaction({
+          region: integration.providerRegion,
+          appId: credential.appId ?? integration.externalAppId,
+          appSecret: credential.appSecret,
+          tenantAccessToken: credential.tenantAccessToken,
+          messageId: event.messageId,
+          reactionId,
+        });
+      } catch (err) {
+        logger.warn({ err, integrationId: integration.id, messageId: event.messageId, reactionId }, "Failed to remove Feishu working reaction");
+      }
+    }
+  }
+}
+
 function persistableAssistantKind(kind: "message" | "ask_user" | "issue_proposal" | "operation_proposal" | "automation_create") {
   return kind === "automation_create" ? "message" : kind;
 }
@@ -347,6 +540,7 @@ export function feishuIntegrationRuntimeService(
     chatMessageId?: string | null;
     runId?: string | null;
     issueId?: string | null;
+    abortSignal?: AbortSignal | null;
   }) {
     const [record] = await db
       .insert(agentIntegrationOutboundMessages)
@@ -362,6 +556,15 @@ export function feishuIntegrationRuntimeService(
       })
       .returning();
     try {
+      if (input.abortSignal?.aborted) {
+        if (record) {
+          await db
+            .update(agentIntegrationOutboundMessages)
+            .set({ status: "error", updatedAt: new Date() })
+            .where(eq(agentIntegrationOutboundMessages.id, record.id));
+        }
+        return null;
+      }
       const sent = await sender.sendText({
         region: input.integration.providerRegion,
         appId: input.credential.appId ?? input.integration.externalAppId,
@@ -398,6 +601,11 @@ export function feishuIntegrationRuntimeService(
     credential: FeishuCredential,
     event: FeishuInboundMessage,
     result: Extract<AgentIntegrationInboundDispatchResult, { status: "accepted" }>,
+    activeGeneration: {
+      abortController: AbortController;
+      generationId: string;
+      release: () => void;
+    },
   ) {
     const conversation = await chats.getById(result.conversationId) as ChatConversation | null;
     const userMessage = result.chatMessageId
@@ -409,44 +617,157 @@ export function feishuIntegrationRuntimeService(
     if (!conversation || !userMessage) {
       throw new Error("Feishu accepted inbound message is missing its Rudder chat conversation or user message");
     }
+    const activeConversation = conversation;
 
-    let activeRunId: string | null = null;
-    const streamed = await assistant.streamChatAssistantReply({
-      conversation,
-      contextLinks: Array.isArray(conversation.contextLinks) ? conversation.contextLinks : [],
-      messages: [userMessage],
-      userMessageId: result.chatMessageId,
-      stream: false,
-      onRunCreated: (runId) => {
-        activeRunId = runId;
-      },
-    });
-    if (streamed.outcome !== "completed") {
-      throw new Error("Feishu chat assistant reply stopped before completion");
+    async function deleteAssistantMessageIfStopped(messageId: string) {
+      if (!activeGeneration.abortController.signal.aborted) return false;
+      await db
+        .delete(chatMessages)
+        .where(and(
+          eq(chatMessages.id, messageId),
+          eq(chatMessages.conversationId, activeConversation.id),
+          eq(chatMessages.role, "assistant"),
+        ));
+      return true;
     }
-    const reply = streamed.reply;
-    const assistantMessage = await chats.addMessage(conversation.id, {
-      orgId: conversation.orgId,
-      role: "assistant",
-      kind: persistableAssistantKind(reply.kind),
-      body: reply.body,
-      structuredPayload: null,
-      runId: activeRunId,
-      replyingAgentId: reply.replyingAgentId ?? integration.agentId,
-    }) as ChatMessage;
-    if (activeRunId) {
-      await chatRuns.linkAssistantMessage(activeRunId, conversation.id, assistantMessage.id);
+
+    let generationTerminalStatus: "completed" | "failed" | "stopped" | "aborted" = "failed";
+    let assistantMessage: ChatMessage | null = null;
+    try {
+      let activeRunId: string | null = null;
+      const streamed = await assistant.streamChatAssistantReply({
+        conversation,
+        contextLinks: Array.isArray(conversation.contextLinks) ? conversation.contextLinks : [],
+        messages: [userMessage],
+        userMessageId: result.chatMessageId,
+        stream: false,
+        abortSignal: activeGeneration.abortController.signal,
+        onRunCreated: (runId) => {
+          activeRunId = runId;
+        },
+      });
+      if (streamed.outcome === "stopped") {
+        generationTerminalStatus = "stopped";
+        return;
+      }
+      if (activeGeneration.abortController.signal.aborted) {
+        generationTerminalStatus = "stopped";
+        return;
+      }
+      const reply = streamed.reply;
+      assistantMessage = await chats.addMessage(conversation.id, {
+        orgId: conversation.orgId,
+        role: "assistant",
+        kind: persistableAssistantKind(reply.kind),
+        body: reply.body,
+        structuredPayload: null,
+        runId: activeRunId,
+        replyingAgentId: reply.replyingAgentId ?? integration.agentId,
+      }) as ChatMessage;
+      if (await deleteAssistantMessageIfStopped(assistantMessage.id)) {
+        generationTerminalStatus = "stopped";
+        return;
+      }
+      if (activeGeneration.abortController.signal.aborted) {
+        generationTerminalStatus = "stopped";
+        return;
+      }
+      const sent = await sendAndRecord({
+        integration,
+        credential,
+        chatId: event.chatId,
+        text: reply.body,
+        conversationId: conversation.id,
+        chatMessageId: assistantMessage.id,
+        runId: activeRunId ?? result.runId,
+        issueId: result.issueId,
+        abortSignal: activeGeneration.abortController.signal,
+      });
+      if (!sent && await deleteAssistantMessageIfStopped(assistantMessage.id)) {
+        generationTerminalStatus = "stopped";
+        return;
+      }
+      if (activeRunId) {
+        await chatRuns.linkAssistantMessage(activeRunId, conversation.id, assistantMessage.id);
+      }
+      if (await deleteAssistantMessageIfStopped(assistantMessage.id)) {
+        generationTerminalStatus = "stopped";
+        return;
+      }
+      generationTerminalStatus = "completed";
+    } catch (error) {
+      if (activeGeneration.abortController.signal.aborted) {
+        if (assistantMessage) {
+          await deleteAssistantMessageIfStopped(assistantMessage.id);
+        }
+        generationTerminalStatus = "stopped";
+        return;
+      }
+      generationTerminalStatus = "failed";
+      throw error;
+    } finally {
+      await chats.markGenerationTerminal(activeGeneration.generationId, generationTerminalStatus).catch((error: unknown) => {
+        logger.warn({ err: error, generationId: activeGeneration.generationId }, "failed to mark Feishu chat generation terminal");
+      });
+      activeGeneration.release();
     }
-    await sendAndRecord({
-      integration,
-      credential,
-      chatId: event.chatId,
-      text: reply.body,
-      conversationId: conversation.id,
-      chatMessageId: assistantMessage.id,
-      runId: activeRunId ?? result.runId,
-      issueId: result.issueId,
-    });
+  }
+
+  async function runAcceptedReplyInBackground(
+    integration: FeishuRuntimeIntegration,
+    credential: FeishuCredential,
+    event: FeishuInboundMessage,
+    result: Extract<AgentIntegrationInboundDispatchResult, { status: "accepted" }>,
+    activeGeneration: {
+      abortController: AbortController;
+      generationId: string;
+      release: () => void;
+    },
+  ) {
+    let didEnterReplyCompletion = false;
+    try {
+      await withWorkingReaction(sender, integration, credential, event, async () => {
+        didEnterReplyCompletion = true;
+        try {
+          await completeAcceptedReply(integration, credential, event, result, activeGeneration);
+        } catch (error) {
+          activeGeneration.release();
+          const body = error instanceof ChatAssistantStreamError && error.partialBody
+            ? error.partialBody
+            : "Rudder accepted your message, but the agent reply failed before a final response was produced.";
+          await sendAndRecord({
+            integration,
+            credential,
+            chatId: event.chatId,
+            text: body,
+            conversationId: result.conversationId,
+            chatMessageId: result.chatMessageId,
+            runId: result.runId,
+            issueId: result.issueId,
+          });
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (!didEnterReplyCompletion) {
+        activeGeneration.release();
+        const terminalStatus = activeGeneration.abortController.signal.aborted ? "stopped" : "failed";
+        await chats.markGenerationTerminal(activeGeneration.generationId, terminalStatus).catch((markError: unknown) => {
+          logger.warn({
+            err: markError,
+            generationId: activeGeneration.generationId,
+          }, "failed to mark Feishu chat generation terminal after background reply setup failure");
+        });
+      }
+      if (!activeGeneration.abortController.signal.aborted) {
+        logger.error({
+          err: error,
+          integrationId: integration.id,
+          conversationId: result.conversationId,
+          chatMessageId: result.chatMessageId,
+        }, "Feishu accepted reply background task failed");
+      }
+    }
   }
 
   async function handleEvent(
@@ -472,25 +793,41 @@ export function feishuIntegrationRuntimeService(
       });
       return result;
     }
+    if (result.status === "quick_command") {
+      await sendAndRecord({
+        integration,
+        credential,
+        chatId: event.chatId,
+        text: result.outbound.text,
+        conversationId: result.conversationId,
+        chatMessageId: result.chatMessageId,
+        runId: result.runId,
+      });
+      return result;
+    }
     if (result.status === "accepted") {
+      const conversation = await chats.getById(result.conversationId) as ChatConversation | null;
+      if (!conversation) {
+        throw new Error("Feishu accepted inbound message is missing its Rudder chat conversation");
+      }
+      const abortController = new AbortController();
+      const releaseGeneration = claimChatGeneration(conversation.id, abortController, null);
+      if (!releaseGeneration) {
+        throw new Error("A Feishu chat reply is already being generated for this conversation");
+      }
+      let generation: Awaited<ReturnType<typeof chats.createGeneration>>;
       try {
-        await completeAcceptedReply(integration, credential, event, result);
+        generation = await chats.createGeneration(conversation.orgId, conversation.id);
       } catch (error) {
-        const body = error instanceof ChatAssistantStreamError && error.partialBody
-          ? error.partialBody
-          : "Rudder accepted your message, but the agent reply failed before a final response was produced.";
-        await sendAndRecord({
-          integration,
-          credential,
-          chatId: event.chatId,
-          text: body,
-          conversationId: result.conversationId,
-          chatMessageId: result.chatMessageId,
-          runId: result.runId,
-          issueId: result.issueId,
-        });
+        releaseGeneration();
         throw error;
       }
+      setActiveChatGenerationId(conversation.id, generation.id);
+      void runAcceptedReplyInBackground(integration, credential, event, result, {
+        abortController,
+        generationId: generation.id,
+        release: releaseGeneration,
+      });
     }
     return result;
   }

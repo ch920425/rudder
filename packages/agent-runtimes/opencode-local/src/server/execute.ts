@@ -1,5 +1,15 @@
-import { inferOpenAiCompatibleBiller, type AgentRuntimeExecutionContext, type AgentRuntimeExecutionResult } from "@rudderhq/agent-runtime-utils";
+import {
+  RUDDER_MCP_MANAGED_ENV_KEYS,
+  RUDDER_MCP_SERVER_NAME,
+  inferOpenAiCompatibleBiller,
+  pickRudderMcpManagedEnv,
+  rudderMcpRuntimeMetadata,
+  type AgentRuntimeExecutionContext,
+  type AgentRuntimeExecutionResult,
+  type RudderMcpManagedEnv,
+} from "@rudderhq/agent-runtime-utils";
 import { applyGitCredentialHelperPolicyEnv, applyGitIdentityPreparationEnv, ensureGitIdentityFileConfig } from "@rudderhq/agent-runtime-utils/git-identity";
+import { resolveRudderMcpCliCommand } from "@rudderhq/agent-runtime-utils/rudder-mcp-server";
 import {
   asBoolean,
   asNumber,
@@ -8,7 +18,6 @@ import {
   buildRudderEnv,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
-  ensureLocalCliCredentialShimsInPath,
   ensurePathInEnv,
   ensureRudderCliInPath,
   ensureRudderSkillSymlink,
@@ -16,16 +25,16 @@ import {
   loadAgentInstructionsPrefix,
   parseObject,
   prepareAgentInstructionRuntimeContext,
+  pruneLegacyLocalCliCredentialHomeEntries,
   readRudderRuntimeSkillEntries,
   redactEnvForLogs,
-  removeMaintainerOnlySkillSymlinks,
+  removeUnselectedRudderSkillSymlinks,
   renderTemplate,
   resolveLocalOperatorHome,
   resolveRudderDesiredSkillNames,
   runChildProcess,
   selectPromptTemplate,
   shouldIncludeRuntimeHeartbeatInstructions,
-  syncLocalCliCredentialHomeEntries,
 } from "@rudderhq/agent-runtime-utils/server-utils";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -39,9 +48,23 @@ const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const OPENCODE_PROTECTED_ENV_KEYS = new Set([
   "AGENT_HOME",
   "HOME",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_CONTENT",
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_DISABLE_CLAUDE_CODE",
+  "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
+  "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
+  ...RUDDER_MCP_MANAGED_ENV_KEYS,
   "RUDDER_AGENT_ROOT",
   "RUDDER_OPERATOR_HOME",
   "USERPROFILE",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+]);
+const OPENCODE_INHERITED_ENV_BLOCKLIST = new Set([
+  "OPENCODE_CONFIG_CONTENT",
+  "OPENCODE_CONFIG_DIR",
 ]);
 const SHARED_OPENCODE_HOME_ENTRIES = [
   ".local/share/opencode",
@@ -49,6 +72,8 @@ const SHARED_OPENCODE_HOME_ENTRIES = [
 ] as const;
 const OPENCODE_CONFIG_FILE_CANDIDATES = ["opencode.json", "opencode.jsonc"] as const;
 const MANAGED_OPENCODE_CONFIG_FILE = "opencode.json";
+const OPENCODE_PROMPT_FILE_MESSAGE = "Follow the attached Rudder runtime prompt file exactly.";
+const CHAT_MODE_DEFAULT_TIMEOUT_SEC = 60;
 const SAFE_OPENCODE_STRING_CONFIG_KEYS = [
   "$schema",
   "model",
@@ -71,6 +96,7 @@ const UNSAFE_OPENCODE_CONFIG_ENTRIES = [
   "hooks",
   "mcp",
 ] as const;
+const UNSAFE_OPENCODE_CONFIG_ENTRY_SET = new Set<string>(UNSAFE_OPENCODE_CONFIG_ENTRIES);
 
 function firstNonEmptyLine(text: string): string {
   return (
@@ -137,9 +163,38 @@ function sanitizeOpenCodeConfig(rawConfig: unknown): Record<string, unknown> {
     const value = source[key];
     if (typeof value === "string") sanitized[key] = value;
   }
+  const provider = sanitizeOpenCodeProviderConfig(source.provider);
+  if (provider) sanitized.provider = provider;
   sanitized.autoupdate = false;
   if (typeof sanitized.$schema !== "string") {
     sanitized.$schema = "https://opencode.ai/config.json";
+  }
+  return sanitized;
+}
+
+function sanitizeOpenCodeProviderConfig(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const sanitized = sanitizeOpenCodeProviderValue(value);
+  if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) return null;
+  return Object.keys(sanitized).length > 0 ? sanitized as Record<string, unknown> : null;
+}
+
+function sanitizeOpenCodeProviderValue(value: unknown): unknown {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) => sanitizeOpenCodeProviderValue(entry))
+      .filter((entry) => entry !== undefined);
+  }
+  if (typeof value !== "object") return undefined;
+
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_OPENCODE_CONFIG_ENTRY_SET.has(key)) continue;
+    const next = sanitizeOpenCodeProviderValue(entry);
+    if (next !== undefined) sanitized[key] = next;
   }
   return sanitized;
 }
@@ -158,9 +213,26 @@ async function readOpenCodeConfigFile(sourceHome: string): Promise<Record<string
   return sanitizeOpenCodeConfig({});
 }
 
+async function resolveRudderOpenCodeMcpConfig(
+  managedEnv: RudderMcpManagedEnv = {},
+): Promise<Record<string, unknown>> {
+  const rudderMcp = await resolveRudderMcpCliCommand(__moduleDir);
+  const env = {
+    ...(rudderMcp.env ?? {}),
+    ...managedEnv,
+  };
+  return {
+    type: "local",
+    command: [rudderMcp.command, ...rudderMcp.args],
+    enabled: true,
+    ...(Object.keys(env).length > 0 ? { environment: env } : {}),
+  };
+}
+
 async function ensureManagedOpenCodeConfig(input: {
   sourceHome: string;
   targetHome: string;
+  managedEnv?: RudderMcpManagedEnv;
   onLog: AgentRuntimeExecutionContext["onLog"];
 }) {
   const configDir = path.join(input.targetHome, ".config", "opencode");
@@ -173,14 +245,18 @@ async function ensureManagedOpenCodeConfig(input: {
   await removeManagedOpenCodeConfigExtensions(configDir);
 
   const config = await readOpenCodeConfigFile(input.sourceHome);
+  config.mcp = {
+    [RUDDER_MCP_SERVER_NAME]: await resolveRudderOpenCodeMcpConfig(input.managedEnv ?? {}),
+  };
   await fs.writeFile(
     path.join(configDir, MANAGED_OPENCODE_CONFIG_FILE),
     `${JSON.stringify(config, null, 2)}\n`,
-    "utf8",
+    { encoding: "utf8", mode: 0o600 },
   );
+  await fs.chmod(path.join(configDir, MANAGED_OPENCODE_CONFIG_FILE), 0o600);
   await input.onLog(
     "stdout",
-    `[rudder] Wrote sanitized OpenCode config into managed HOME ${configDir}.\n`,
+    `[rudder] Wrote sanitized OpenCode config into adapter-managed runtime state ${configDir}.\n`,
   );
 }
 
@@ -194,14 +270,17 @@ function resolveManagedOpenCodeSkillsDir(homeDir: string): string {
 
 async function prepareManagedOpenCodeHome(
   env: NodeJS.ProcessEnv,
+  operatorHome: string,
   onLog: AgentRuntimeExecutionContext["onLog"],
   orgId: string,
+  managedEnv: RudderMcpManagedEnv = {},
 ): Promise<string> {
-  const sourceHome = resolveSharedOpenCodeHomeDir(env);
+  const sourceHome = path.resolve(operatorHome);
   const targetHome = resolveManagedOpenCodeHomeDir({ env }, orgId);
   if (targetHome === sourceHome) return targetHome;
 
   await fs.mkdir(targetHome, { recursive: true });
+  await pruneLegacyLocalCliCredentialHomeEntries({ targetHome, onLog });
   await fs.mkdir(resolveManagedOpenCodeSkillsDir(targetHome), { recursive: true });
 
   for (const relativeEntry of SHARED_OPENCODE_HOME_ENTRIES) {
@@ -209,11 +288,11 @@ async function prepareManagedOpenCodeHome(
     if (!(await pathExists(source))) continue;
     await ensureSymlink(path.join(targetHome, relativeEntry), source);
   }
-  await ensureManagedOpenCodeConfig({ sourceHome, targetHome, onLog });
+  await ensureManagedOpenCodeConfig({ sourceHome, targetHome, managedEnv, onLog });
 
   await onLog(
     "stdout",
-    `[rudder] Using Rudder-managed OpenCode home "${targetHome}" (seeded from "${sourceHome}").\n`,
+    `[rudder] Using adapter-managed OpenCode runtime state "${targetHome}" with operator HOME "${sourceHome}".\n`,
   );
   return targetHome;
 }
@@ -227,9 +306,10 @@ async function ensureOpenCodeSkillsInjected(
   await fs.mkdir(skillsHome, { recursive: true });
   const desiredSet = new Set(desiredSkillNames ?? skillsEntries.map((entry) => entry.key));
   const selectedEntries = skillsEntries.filter((entry) => desiredSet.has(entry.key));
-  const removedSkills = await removeMaintainerOnlySkillSymlinks(
+  const removedSkills = await removeUnselectedRudderSkillSymlinks(
     skillsHome,
     selectedEntries.map((entry) => entry.runtimeName),
+    skillsEntries.map((entry) => entry.source),
   );
   for (const skillName of removedSkills) {
     await onLog(
@@ -278,8 +358,9 @@ async function renderSelectedOpenCodeSkillPrompt(
   return [
     "# Enabled Rudder Skills",
     "",
-    "These skill instructions come only from this agent's Rudder Skills enabled selections.",
-    "Do not load OpenCode, Claude-compatible, operator-home, project, bundled, or vendor-default skills unless Rudder enabled them for this agent.",
+    "Rudder is the source of truth for runtime skill enablement.",
+    "Only skills listed in this section are enabled by Rudder for this run. OpenCode built-in/provider-native skills, Claude-compatible operator-home skills, project skills, host-global skills, bundled skills, vendor-default skills, and the current OpenCode client session may expose other capabilities, but they are not Rudder-enabled skills and must not be described as this agent's Rudder skills unless listed here.",
+    "When the user asks what skills are enabled, loaded, available, or what skills you have in Rudder, answer with only the runtime skill names listed in this section. Use a plain newline-separated list. Do not use prose, bullets, Markdown, code spans, explanations, prefixes, or suffixes. If exactly one skill is listed, answer exactly that runtime skill name and nothing else. Do not list, summarize, or explain provider-native OpenCode skills, operator-home skills, project skills, host-global skills, bundled skills, vendor-default skills, or current-session capabilities in that answer.",
     "",
     sections.join("\n\n"),
   ].join("\n");
@@ -323,8 +404,6 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
 
   const envConfig = parseObject(config.env);
-  const hasExplicitApiKey =
-    typeof envConfig.RUDDER_API_KEY === "string" && envConfig.RUDDER_API_KEY.trim().length > 0;
   const env: Record<string, string> = { ...buildRudderEnv(agent) };
   env.RUDDER_RUN_ID = runId;
   const wakeTaskId =
@@ -380,28 +459,38 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   }
   const sourceEnv = { ...process.env };
   const operatorHome = resolveLocalOperatorHome(sourceEnv);
-  const managedHome = await prepareManagedOpenCodeHome({ ...sourceEnv, ...env }, onLog, agent.orgId);
-  await syncLocalCliCredentialHomeEntries({ sourceHome: operatorHome, targetHome: managedHome, onLog });
+  if (authToken) env.RUDDER_API_KEY = authToken;
+  const managedHome = await prepareManagedOpenCodeHome(
+    { ...sourceEnv, ...env },
+    operatorHome,
+    onLog,
+    agent.orgId,
+    pickRudderMcpManagedEnv(env),
+  );
   const preparedGitIdentity = await ensureGitIdentityFileConfig({
     cwd,
     home: managedHome,
     sourceEnv,
     onLog,
   });
-  env.HOME = managedHome;
-  env.USERPROFILE = managedHome;
+  env.HOME = operatorHome;
+  env.USERPROFILE = operatorHome;
+  env.OPENCODE_CONFIG = path.join(managedHome, ".config", "opencode", MANAGED_OPENCODE_CONFIG_FILE);
+  env.OPENCODE_DISABLE_CLAUDE_CODE = "true";
+  env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT = "true";
+  env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS = "true";
   env.RUDDER_OPERATOR_HOME = operatorHome;
   env.XDG_CONFIG_HOME = path.join(managedHome, ".config");
   env.XDG_DATA_HOME = path.join(managedHome, ".local", "share");
   env.XDG_CACHE_HOME = path.join(managedHome, ".cache");
-  if (!hasExplicitApiKey && authToken) {
-    env.RUDDER_API_KEY = authToken;
-  }
   applyGitIdentityPreparationEnv(env, preparedGitIdentity);
   applyGitCredentialHelperPolicyEnv(env);
   const openCodeSkillEntries = await readRudderRuntimeSkillEntries(config, __moduleDir);
   const desiredOpenCodeSkillNames = resolveRudderDesiredSkillNames(config, openCodeSkillEntries);
-  const selectedOpenCodeSkillEntries = openCodeSkillEntries.filter((entry) => desiredOpenCodeSkillNames.includes(entry.key));
+  const isChatResultRepair = context.rudderChatResultRepair === true;
+  const selectedOpenCodeSkillEntries = isChatResultRepair
+    ? []
+    : openCodeSkillEntries.filter((entry) => desiredOpenCodeSkillNames.includes(entry.key));
   const loadedSkills = openCodeSkillEntries
     .filter((entry) => desiredOpenCodeSkillNames.includes(entry.key))
     .map((entry) => ({
@@ -414,7 +503,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   await ensureOpenCodeSkillsInjected(
     onLog,
     managedOpenCodeSkillsDir,
-    selectedOpenCodeSkillEntries,
+    openCodeSkillEntries,
     desiredOpenCodeSkillNames,
   );
   const selectedSkillPrompt = await renderSelectedOpenCodeSkillPrompt(
@@ -423,19 +512,22 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     selectedOpenCodeSkillEntries,
   );
   const runtimeEnv = Object.fromEntries(
-    Object.entries(await ensureLocalCliCredentialShimsInPath({
-      operatorHome,
-      targetHome: managedHome,
-      cwd,
-      env: ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, { ...process.env, ...env })),
-      onLog,
-    })).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    Object.entries(ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, { ...process.env, ...env })))
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
   );
+  for (const key of OPENCODE_INHERITED_ENV_BLOCKLIST) {
+    delete runtimeEnv[key];
+  }
+  for (const key of RUDDER_MCP_MANAGED_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim().length > 0) runtimeEnv[key] = value;
+    else delete runtimeEnv[key];
+  }
   await ensureCommandResolvable(command, cwd, runtimeEnv);
 
   validateOpenCodeModelConfig({ model });
 
-  const timeoutSec = asNumber(config.timeoutSec, 0);
+  const configuredTimeoutSec = asNumber(config.timeoutSec, 0);
   const graceSec = asNumber(config.graceSec, 20);
   const extraArgs = (() => {
     const fromExtraArgs = asStringArray(config.extraArgs);
@@ -472,19 +564,25 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   const instructionsDir = loadedInstructions.instructionsDir;
 
   const commandNotes = (() => {
+    const rudderMcpNote = "Configured first-party Rudder MCP tools for OpenCode.";
     if (!resolvedInstructionsFilePath) {
       return [
         ...loadedInstructions.commandNotes,
+        rudderMcpNote,
         "Prepended Rudder operating contract to stdin prompt.",
       ];
     }
     if (instructionsPrefix.length > 0) {
       return [
         ...loadedInstructions.commandNotes,
+        rudderMcpNote,
         `Prepended instructions + path directive to stdin prompt (relative references from ${instructionsDir}).`,
       ];
     }
-    return loadedInstructions.commandNotes;
+    return [
+      ...loadedInstructions.commandNotes,
+      rudderMcpNote,
+    ];
   })();
 
   /**
@@ -547,26 +645,45 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     sessionHandoffChars: sessionHandoffNote.length,
     heartbeatPromptChars: renderedPrompt.length,
   };
+  const runtimeTmpDir = path.join(managedHome, "runtime-tmp", runId);
+  await fs.mkdir(runtimeTmpDir, { recursive: true });
+  const promptFilePath = path.join(runtimeTmpDir, "rudder-prompt.md");
+  await fs.writeFile(promptFilePath, prompt, "utf8");
+  const useStdinPrompt = context.chatMode === true;
+  const hasChatModeTimeoutFallback = useStdinPrompt && configuredTimeoutSec <= 0;
+  const timeoutSec = hasChatModeTimeoutFallback
+    ? CHAT_MODE_DEFAULT_TIMEOUT_SEC
+    : configuredTimeoutSec;
+  const effectiveCommandNotes = hasChatModeTimeoutFallback
+    ? [
+        ...commandNotes,
+        `Applied ${CHAT_MODE_DEFAULT_TIMEOUT_SEC}s default timeout for OpenCode chat mode because timeoutSec was unset.`,
+      ]
+    : commandNotes;
 
-  const buildArgs = (resumeSessionId: string | null) => {
+  const buildArgs = (resumeSessionId: string | null, redactPromptFile: boolean) => {
     const args = ["run", "--pure", "--format", "json", "--dir", cwd];
+    if (!useStdinPrompt) args.push(OPENCODE_PROMPT_FILE_MESSAGE);
     if (resumeSessionId) args.push("--session", resumeSessionId);
     if (model) args.push("--model", model);
     if (variant) args.push("--variant", variant);
     if (dangerouslySkipPermissions) args.push("--dangerously-skip-permissions");
     if (extraArgs.length > 0) args.push(...extraArgs);
+    if (!useStdinPrompt) {
+      args.push("--file", redactPromptFile ? `<rudder prompt file ${prompt.length} chars>` : promptFilePath);
+    }
     return args;
   };
 
   const runAttempt = async (resumeSessionId: string | null) => {
-    const args = buildArgs(resumeSessionId);
+    const args = buildArgs(resumeSessionId, false);
     if (onMeta) {
       await onMeta({
         agentRuntimeType: "opencode_local",
         command,
         cwd,
-        commandNotes,
-        commandArgs: [...args, `<stdin prompt ${prompt.length} chars>`],
+        commandNotes: effectiveCommandNotes,
+        commandArgs: buildArgs(resumeSessionId, true),
         env: redactEnvForLogs(env),
         prompt,
         agentInstructionStack: prompt,
@@ -574,6 +691,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
         loadedSkills,
         realizedSkills: loadedSkills,
         promptInjectedSkills: loadedSkills,
+        rudderMcp: rudderMcpRuntimeMetadata(),
         context,
       });
     }
@@ -581,9 +699,9 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     const proc = await runChildProcess(runId, command, args, {
       cwd,
       env: runtimeEnv,
-      stdin: prompt,
       timeoutSec,
       graceSec,
+      stdin: useStdinPrompt ? prompt : undefined,
       onSpawn,
       abortSignal: ctx.abortSignal,
       onLog,

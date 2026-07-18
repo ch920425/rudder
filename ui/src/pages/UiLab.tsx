@@ -735,6 +735,7 @@ const fixtureChatConversation: ChatConversation = {
   id: "chat-ui-lab",
   orgId: "org-rudder",
   status: "active",
+  mutability: "native_chat",
   title: "UI Lab component review",
   summary: "Fixture conversation for reviewing chat components.",
   latestReplyPreview: "I split the component inventory into visible lab states.",
@@ -1872,7 +1873,7 @@ function CommonComponentsSection() {
                   categoryLabel: "Maintainer",
                   locationLabel: ".agents/skills/maintainer",
                   description: "Screenshot-driven Rudder UI polish and narrow visible interaction fixes.",
-                  detailsHref: "/skills/rudder-ui-polish-maintainer",
+                  detailsHref: "/library?skill=rudder-ui-polish-maintainer&skillFile=SKILL.md",
                 }}
               />
             </p>

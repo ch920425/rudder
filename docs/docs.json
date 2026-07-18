@@ -26,7 +26,6 @@
     "links": [
       {
         "label": "GitHub",
-        "icon": "github",
         "href": "https://github.com/Undertone0809/rudder"
       }
     ]
@@ -66,6 +65,7 @@
             "pages": [
               "how-to/issue-lifecycle",
               "how-to/create-agent",
+              "how-to/configure-feishu-integration",
               "how-to/configure-agent-runtime"
             ]
           },
@@ -73,6 +73,8 @@
             "group": "Project",
             "icon": "folder-git-2",
             "pages": [
+              "about",
+              "contact",
               "releases"
             ]
           }
@@ -110,6 +112,7 @@
             "pages": [
               "zh/how-to/issue-lifecycle",
               "zh/how-to/create-agent",
+              "zh/how-to/configure-feishu-integration",
               "zh/how-to/configure-agent-runtime"
             ]
           },
@@ -167,6 +170,14 @@
         "header": "Project",
         "items": [
           {
+            "label": "About",
+            "href": "/about"
+          },
+          {
+            "label": "Contact",
+            "href": "/contact"
+          },
+          {
             "label": "GitHub",
             "href": "https://github.com/Undertone0809/rudder"
           },
@@ -179,6 +190,22 @@
     ]
   },
   "redirects": [
+    {
+      "source": "/home",
+      "destination": "/"
+    },
+    {
+      "source": "/en",
+      "destination": "/"
+    },
+    {
+      "source": "/en/:path*",
+      "destination": "/:path*"
+    },
+    {
+      "source": "/manifest.json",
+      "destination": "/site.webmanifest"
+    },
     {
       "source": "/concepts/messenger-approvals",
       "destination": "/concepts/chat-messenger"

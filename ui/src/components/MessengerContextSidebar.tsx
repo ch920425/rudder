@@ -5,7 +5,7 @@ import { ApiError } from "@/api/client";
 import { messengerApi } from "@/api/messenger";
 import { organizationsApi } from "@/api/orgs";
 import { AgentIcon } from "@/components/AgentAvatar";
-import { ProjectIcon, ProjectIconGrid } from "@/components/ProjectIdentity";
+import { ProjectIcon } from "@/components/ProjectIdentity";
 import { StatusIcon } from "@/components/StatusIcon";
 import {
   DropdownMenu,
@@ -27,6 +27,7 @@ import { useOrganization } from "@/context/OrganizationContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { messengerThreadKindLabel, resolveMessengerRoute, useMessengerModel } from "@/hooks/useMessenger";
 import { useScrollbarActivityRef } from "@/hooks/useScrollbarActivityRef";
+import { isFeishuBackedConversation } from "@/lib/chat-source";
 import { displayChatTitle } from "@/lib/chat-title";
 import { rememberMessengerPath } from "@/lib/messenger-memory";
 import {
@@ -45,6 +46,7 @@ import {
 } from "@/lib/messenger-unread-scroll";
 import { toOrganizationRelativePath } from "@/lib/organization-routes";
 import { projectColorCssVars } from "@/lib/project-colors";
+import { getProjectIconComponent } from "@/lib/project-icons";
 import {
   getProjectOrderStorageKey,
   PROJECT_ORDER_UPDATED_EVENT,
@@ -53,6 +55,7 @@ import {
 } from "@/lib/project-order";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useNavigate } from "@/lib/router";
+import { resolveSourceBadge, type SourceBadge } from "@/lib/source-badge";
 import { cn, relativeTime } from "@/lib/utils";
 import {
   closestCenter,
@@ -70,7 +73,7 @@ import {
   type DragStartEvent,
 } from "@dnd-kit/core";
 import { arrayMove, SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { buildChatMentionHref, DEFAULT_PROJECT_ICON, formatMessengerPreview, formatMessengerTitle, PROJECT_ICONS, type Agent, type ChatConversation, type MessengerCustomGroupsResponse, type MessengerCustomGroupWithEntries, type ProjectIconName } from "@rudderhq/shared";
+import { buildChatMentionHref, DEFAULT_PROJECT_ICON, formatMessengerPreview, formatMessengerTitle, MESSENGER_CUSTOM_GROUP_EMOJI_ICONS, PROJECT_ICONS, type Agent, type ChatConversation, type MessengerCustomGroupWithEntries, type ProjectIconName } from "@rudderhq/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -85,6 +88,7 @@ import {
   FolderInput,
   FolderPlus,
   GitFork,
+  GripVertical,
   ListFilter,
   Loader2,
   Mail,
@@ -107,15 +111,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 
 type ThreadOrganizationRule = "latest" | "project" | "agent" | "kind" | "attention" | "custom";
 type MessengerThreadDensity = "comfortable" | "compact";
+type SortableDragHandleProps = Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">;
 type CustomGroupEditorState = { mode: "create"; threadKey?: string };
 type CustomGroupRenameState = { group: MessengerCustomGroupWithEntries; name: string };
-type PendingCustomGroupMerge = {
-  id: string;
-  name: string;
-  icon: string | null;
-  threadKeys: string[];
-  createdAt: string;
-};
+type MessengerDragIntent = "move-into-group" | "move-out-of-group" | "reorder-group" | "reorder-entry" | null;
+type MessengerInsertionPlacement = "before" | "after" | null;
 
 const THREAD_ORGANIZATION_STORAGE_KEY = "rudder.messengerThreadOrganizationByOrg";
 const THREAD_DENSITY_STORAGE_KEY = "rudder.messengerThreadDensityByOrg";
@@ -132,6 +132,8 @@ const DEFAULT_THREAD_DENSITY: MessengerThreadDensity = "compact";
 const DEFAULT_SPLIT_ISSUE_NOTIFICATIONS = true;
 const MANAGED_GROUP_INITIAL_VISIBLE_COUNT = 6;
 const MANAGED_GROUP_VISIBLE_INCREMENT = 10;
+const MESSENGER_AUTO_LOAD_RENDERED_THREAD_LIMIT = 160;
+const SELECTED_READ_EMPHASIS_HOLD_MS = 1200;
 const DELETE_AFTER_STOP_RETRY_DELAYS_MS = [120, 300, 700] as const;
 const CUSTOM_GROUP_COLOR_OPTIONS = ["slate", "teal", "sky", "indigo", "amber", "rose", "red", "orange"] as const;
 type CustomGroupColor = (typeof CUSTOM_GROUP_COLOR_OPTIONS)[number];
@@ -204,6 +206,55 @@ const MESSENGER_THREAD_DND_MEASURING = {
     frequency: MeasuringFrequency.Optimized,
   },
 } as const;
+
+function MessengerDragHandle({
+  dragHandleProps,
+  label,
+  compact = false,
+}: {
+  dragHandleProps?: SortableDragHandleProps;
+  label: string;
+  compact?: boolean;
+}) {
+  if (!dragHandleProps) return null;
+  return (
+    <button
+      type="button"
+      {...dragHandleProps.attributes}
+      {...dragHandleProps.listeners}
+      aria-label={label}
+      title={label}
+      className={cn(
+        "shrink-0 cursor-grab touch-none rounded-[calc(var(--radius-sm)-2px)] text-muted-foreground/55 opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-[color:var(--surface-active)] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 active:cursor-grabbing group-hover:opacity-100 group-focus-within:opacity-100",
+        compact ? "mt-0 flex h-5 w-4 items-center justify-center" : "mt-0.5 flex h-6 w-4 items-center justify-center",
+      )}
+    >
+      <GripVertical className="h-3.5 w-3.5" aria-hidden />
+    </button>
+  );
+}
+
+function MessengerInsertionLine({
+  placement,
+  tone = "accent",
+}: {
+  placement: MessengerInsertionPlacement;
+  tone?: "accent" | "group";
+}) {
+  if (!placement) return null;
+  return (
+    <div
+      data-testid={`messenger-insertion-line-${placement}`}
+      className={cn(
+        "pointer-events-none absolute left-2 right-2 h-0.5 rounded-full",
+        placement === "before" ? "-top-1" : "-bottom-1",
+        tone === "group"
+          ? "bg-[color:color-mix(in_oklab,var(--messenger-group-text)_58%,transparent)]"
+          : "bg-[color:var(--accent-strong)]",
+      )}
+    />
+  );
+}
 
 function escapeMarkdownLinkLabel(value: string) {
   return value.replace(/\\/g, "\\\\").replace(/]/g, "\\]");
@@ -598,6 +649,65 @@ function CustomGroupIcon({ icon }: { icon?: string | null }) {
   );
 }
 
+function CustomGroupIconPicker({
+  icon,
+  ariaLabel,
+  onIconChange,
+}: {
+  icon: string | null | undefined;
+  ariaLabel: string;
+  onIconChange: (icon: string) => void;
+}) {
+  const currentIcon = customGroupIconLabel(icon);
+  return (
+    <div className="space-y-1.5" aria-label={ariaLabel}>
+      <div className="grid grid-cols-6 gap-1.5" aria-label={`${ariaLabel} options`}>
+        {PROJECT_ICONS.map((candidate) => {
+          const Icon = getProjectIconComponent(candidate);
+          const selected = currentIcon && isProjectIconName(currentIcon) ? candidate === currentIcon : false;
+          return (
+            <button
+              key={candidate}
+              type="button"
+              className={cn(
+                "relative inline-flex h-9 w-9 items-center justify-center rounded-[calc(var(--radius-sm)-1px)] border text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                selected
+                  ? "border-[color:color-mix(in_oklab,var(--project-accent-color)_54%,var(--border-base))] bg-muted/55 text-[color:var(--project-accent-color)]"
+                  : "border-border/70 bg-transparent",
+              )}
+              aria-label={`Select ${candidate} project icon`}
+              aria-pressed={selected}
+              onClick={() => onIconChange(candidate)}
+            >
+              <Icon className="h-5 w-5" strokeWidth={2.2} />
+            </button>
+          );
+        })}
+        {MESSENGER_CUSTOM_GROUP_EMOJI_ICONS.map((candidate) => {
+          const selected = candidate === currentIcon;
+          return (
+            <button
+              key={candidate}
+              type="button"
+              className={cn(
+                "relative inline-flex h-9 w-9 items-center justify-center rounded-[calc(var(--radius-sm)-1px)] border text-[18px] leading-none outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
+                selected
+                  ? "border-[color:color-mix(in_oklab,var(--project-accent-color)_54%,var(--border-base))] bg-muted/55"
+                  : "border-border/70 bg-transparent",
+              )}
+              aria-label={`Select ${candidate} group emoji`}
+              aria-pressed={selected}
+              onClick={() => onIconChange(candidate)}
+            >
+              <span aria-hidden>{candidate}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function CustomGroupEditor({
   name,
   icon,
@@ -643,9 +753,9 @@ function CustomGroupEditor({
         className="mt-1.5 rounded-[calc(var(--radius-sm)-1px)] border border-[color:color-mix(in_oklab,var(--border-soft)_74%,transparent)] bg-[color:color-mix(in_oklab,var(--surface-page)_72%,transparent)] p-1.5"
         style={customGroupProjectColorCssVars(color)}
       >
-        <ProjectIconGrid
-          icon={customGroupProjectIconName(icon)}
-          ariaLabel="Group project icons"
+        <CustomGroupIconPicker
+          icon={icon}
+          ariaLabel="Group icons"
           onIconChange={onIconChange}
         />
       </div>
@@ -826,14 +936,6 @@ function customGroupSectionKey(groupId: string) {
 
 function customGroupIdFromSectionKey(sectionKey: string) {
   return sectionKey.startsWith("custom-group:") ? sectionKey.slice("custom-group:".length) : null;
-}
-
-function pendingCustomGroupSectionKey(groupId: string) {
-  return `pending-custom-group:${groupId}`;
-}
-
-function pendingCustomGroupId(threadKeys: string[]) {
-  return threadKeys.map(sanitizeThreadKey).join("--");
 }
 
 function sortProjectThreadSections(
@@ -1186,6 +1288,7 @@ function ChatThreadRow({
   conversation,
   agent,
   agentId,
+  sourceBadge,
   href,
   active,
   generating,
@@ -1196,9 +1299,11 @@ function ChatThreadRow({
   onCommitRename,
   onStartRename,
   onRegenerateTitle,
+  titleGenerating = false,
   onFork,
   onArchive,
   onDelete,
+  archiveDeleteAllowed = true,
   onTogglePin,
   onToggleUnread,
   onCopyConversationLink,
@@ -1215,6 +1320,7 @@ function ChatThreadRow({
   conversation: ChatConversation;
   agent: Agent | null;
   agentId: string | null;
+  sourceBadge?: SourceBadge | null;
   href: string;
   active: boolean;
   generating: boolean;
@@ -1223,11 +1329,13 @@ function ChatThreadRow({
   renameDraft: string;
   onRenameDraftChange: (value: string) => void;
   onCommitRename: () => void;
-  onStartRename: () => void;
+  onStartRename?: () => void;
   onRegenerateTitle?: () => void;
+  titleGenerating?: boolean;
   onFork: () => void;
   onArchive: () => void;
   onDelete: () => void;
+  archiveDeleteAllowed?: boolean;
   onTogglePin: () => void;
   onToggleUnread: () => void;
   onCopyConversationLink: () => void;
@@ -1237,7 +1345,7 @@ function ChatThreadRow({
   onMoveToCustomGroup?: (groupId: string) => void;
   onRemoveFromCustomGroup?: () => void;
   onCreateCustomGroup?: () => void;
-  dragHandleProps?: Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">;
+  dragHandleProps?: SortableDragHandleProps;
   dragging?: boolean;
   onSelect: (href: string) => void;
 }) {
@@ -1248,19 +1356,19 @@ function ChatThreadRow({
   const secondaryActionClass = compact ? "right-7" : "right-8";
 
   useEffect(() => {
-    if (generating) setActionsOpen(false);
-  }, [generating]);
+    if (generating || titleGenerating) setActionsOpen(false);
+  }, [generating, titleGenerating]);
 
   return (
     <div
-      {...dragHandleProps?.attributes}
-      {...dragHandleProps?.listeners}
       data-testid={`messenger-thread-${sanitizeThreadKey(`chat:${conversation.id}`)}`}
       data-messenger-thread-key={`chat:${conversation.id}`}
       className={cn(
-        "group relative mx-1.5 flex rounded-[calc(var(--radius-md)-2px)] border transition-[background-color,border-color,color]",
-        compact ? "items-center gap-2 px-2 py-1.5" : "items-start gap-3 px-3 py-2.5",
-        dragHandleProps && "touch-none cursor-pointer",
+        "group relative flex [contain-intrinsic-size:auto_44px] [content-visibility:auto] rounded-[calc(var(--radius-md)-2px)] border transition-[background-color,border-color,color]",
+        customGroupId ? "mx-0" : "mx-1.5",
+        compact
+          ? cn("items-center gap-2 py-1.5", customGroupId ? "px-1.5" : "px-2")
+          : cn("items-start gap-3 py-2.5", customGroupId ? "px-2" : "px-3"),
         active
           ? "chat-conversation-active border-[color:var(--border-strong)] bg-[color:color-mix(in_oklab,var(--surface-active)_90%,var(--surface-elevated))]"
           : "border-transparent hover:border-[color:color-mix(in_oklab,var(--border-soft)_70%,transparent)] hover:bg-[color:color-mix(in_oklab,var(--surface-active)_62%,transparent)]",
@@ -1268,6 +1376,11 @@ function ChatThreadRow({
         dragging && "shadow-sm ring-1 ring-border/70",
       )}
     >
+      <MessengerDragHandle
+        dragHandleProps={dragHandleProps}
+        label={`Drag ${conversationDisplayTitle(conversation)}`}
+        compact={compact}
+      />
       <ChatAgentThreadAvatar
         agent={agent}
         agentId={agentId}
@@ -1314,6 +1427,24 @@ function ChatThreadRow({
                   )}
                 >
                   <span className="truncate">{conversationDisplayTitle(conversation)}</span>
+                  {sourceBadge ? (
+                    <span
+                      data-testid={`messenger-source-badge-${sanitizeThreadKey(`chat:${conversation.id}`)}`}
+                      className="inline-flex shrink-0 items-center rounded-[calc(var(--radius-sm)-2px)] border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-sky-700 dark:text-sky-300"
+                    >
+                      {sourceBadge.label}
+                    </span>
+                  ) : null}
+                  {titleGenerating ? (
+                    <span
+                      data-testid={`messenger-title-generating-${sanitizeThreadKey(`chat:${conversation.id}`)}`}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[color:color-mix(in_oklab,var(--surface-active)_76%,transparent)] px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground"
+                      aria-label="Generating chat title"
+                    >
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden />
+                      Naming
+                    </span>
+                  ) : null}
                 </div>
                 {!compact ? (
                   <div
@@ -1333,7 +1464,7 @@ function ChatThreadRow({
                 className={cn(
                   "block shrink-0 whitespace-nowrap text-right text-[10px] leading-none tabular-nums text-muted-foreground transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0",
                   compact ? "w-11" : "mt-0.5 w-12",
-                  (actionsOpen || generating) && "opacity-0",
+                  (actionsOpen || generating || titleGenerating) && "opacity-0",
                 )}
               >
                 {timeLabel}
@@ -1355,6 +1486,19 @@ function ChatThreadRow({
             </span>
           ) : null}
 
+          {titleGenerating ? (
+            <span
+              data-testid={`messenger-title-spinner-${sanitizeThreadKey(`chat:${conversation.id}`)}`}
+              aria-label="Generating chat title"
+              className={cn(
+                "pointer-events-none absolute top-1/2 z-10 inline-flex -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-opacity duration-150",
+                compact ? "right-1.5 h-5 w-5" : "right-2 h-6 w-6",
+              )}
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.25} aria-hidden />
+            </span>
+          ) : null}
+
           {conversation.isPinned ? (
             <button
               type="button"
@@ -1362,7 +1506,7 @@ function ChatThreadRow({
               className={cn(
                 "absolute top-1/2 z-10 -translate-y-1/2 rounded-md p-1 text-[color:var(--accent-strong)] opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-[color:var(--surface-page)] hover:text-[color:var(--accent-strong)] focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100",
                 rightActionClass,
-                (actionsOpen || generating) && "pointer-events-none opacity-0",
+                (actionsOpen || generating || titleGenerating) && "pointer-events-none opacity-0",
               )}
               aria-label="Unpin chat"
               title="Unpin chat"
@@ -1380,6 +1524,7 @@ function ChatThreadRow({
                   "absolute top-1/2 z-10 -translate-y-1/2 rounded-md p-1 text-muted-foreground transition-[opacity,background-color,color] duration-150 hover:bg-[color:var(--surface-page)] hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100",
                   conversation.isPinned ? secondaryActionClass : rightActionClass,
                   actionsOpen ? "opacity-100" : "opacity-0",
+                  titleGenerating && "pointer-events-none opacity-0",
                 )}
                 aria-label="Chat actions"
               >
@@ -1387,13 +1532,19 @@ function ChatThreadRow({
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="surface-overlay text-foreground">
-              <DropdownMenuItem onClick={onStartRename}>
-                <PencilLine className="h-4 w-4" />
-                Rename
-              </DropdownMenuItem>
+              {onStartRename ? (
+                <DropdownMenuItem onClick={onStartRename}>
+                  <PencilLine className="h-4 w-4" />
+                  Rename
+                </DropdownMenuItem>
+              ) : null}
               {onRegenerateTitle ? (
-                <DropdownMenuItem onClick={onRegenerateTitle}>
-                  <RefreshCw className="h-4 w-4" />
+                <DropdownMenuItem disabled={titleGenerating} onClick={onRegenerateTitle}>
+                  {titleGenerating ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-4 w-4" />
+                  )}
                   Regenerate title
                 </DropdownMenuItem>
               ) : null}
@@ -1468,18 +1619,22 @@ function ChatThreadRow({
                   </DropdownMenuSub>
                 </>
               ) : null}
-              <DropdownMenuItem onClick={onArchive}>
-                <Archive className="h-4 w-4" />
-                Archive
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                variant="destructive"
-                onClick={onDelete}
-                title={generating ? "Stops the active reply before deleting this chat." : undefined}
-              >
-                <Trash2 className="h-4 w-4" />
-                Delete
-              </DropdownMenuItem>
+              {archiveDeleteAllowed ? (
+                <>
+                  <DropdownMenuItem onClick={onArchive}>
+                    <Archive className="h-4 w-4" />
+                    Archive
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    variant="destructive"
+                    onClick={onDelete}
+                    title={generating ? "Stops the active reply before deleting this chat." : undefined}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Delete
+                  </DropdownMenuItem>
+                </>
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
         </>
@@ -1492,6 +1647,7 @@ function ThreadRow({
   thread,
   active,
   density,
+  preserveUnreadEmphasis = false,
   onTogglePin,
   onHideIssue,
   customGroups,
@@ -1507,6 +1663,7 @@ function ThreadRow({
   thread: ReturnType<typeof useMessengerModel>["threadSummaries"][number];
   active: boolean;
   density: MessengerThreadDensity;
+  preserveUnreadEmphasis?: boolean;
   onTogglePin: () => void;
   onHideIssue?: () => void;
   customGroups?: MessengerCustomGroupWithEntries[];
@@ -1515,7 +1672,7 @@ function ThreadRow({
   onMoveToCustomGroup?: (groupId: string) => void;
   onRemoveFromCustomGroup?: () => void;
   onCreateCustomGroup?: () => void;
-  dragHandleProps?: Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">;
+  dragHandleProps?: SortableDragHandleProps;
   dragging?: boolean;
   onSelect: (thread: ReturnType<typeof useMessengerModel>["threadSummaries"][number]) => void;
 }) {
@@ -1532,6 +1689,7 @@ function ThreadRow({
     thread.metadata?.splitIssue === true && typeof thread.metadata.status === "string"
       ? thread.metadata.status
       : null;
+  const emphasizeUnread = active || preserveUnreadEmphasis || thread.unreadCount > 0;
   const activeExecutionRunId =
     thread.metadata?.splitIssue === true && typeof thread.metadata.activeExecutionRunId === "string"
       ? thread.metadata.activeExecutionRunId
@@ -1543,20 +1701,26 @@ function ThreadRow({
 
   return (
     <div
-      {...dragHandleProps?.attributes}
-      {...dragHandleProps?.listeners}
       data-testid={`messenger-thread-${sanitizeThreadKey(thread.threadKey)}`}
       data-messenger-thread-key={thread.threadKey}
       className={cn(
-        "group relative mx-1.5 flex rounded-[calc(var(--radius-md)-2px)] border transition-[background-color,border-color,color]",
-        compact ? "items-center gap-2 px-2 py-1.5" : "items-start gap-3 px-3 py-2.5",
-        dragHandleProps && "touch-none cursor-pointer",
+        "group relative flex [contain-intrinsic-size:auto_44px] [content-visibility:auto] rounded-[calc(var(--radius-md)-2px)] border transition-[background-color,border-color,color]",
+        customGroupId ? "mx-0" : "mx-1.5",
+        compact
+          ? cn("items-center gap-2 py-1.5", customGroupId ? "px-1.5" : "px-2")
+          : cn("items-start gap-3 py-2.5", customGroupId ? "px-2" : "px-3"),
         active
           ? "chat-conversation-active border-[color:var(--border-strong)] bg-[color:color-mix(in_oklab,var(--surface-active)_90%,var(--surface-elevated))]"
           : "border-transparent hover:border-[color:color-mix(in_oklab,var(--border-soft)_70%,transparent)] hover:bg-[color:color-mix(in_oklab,var(--surface-active)_62%,transparent)]",
+        customGroupId && "text-[color:var(--messenger-group-entry-text)] dark:text-[color:var(--messenger-group-entry-text-dark)]",
         dragging && "opacity-80 shadow-sm ring-1 ring-border/70",
       )}
     >
+      <MessengerDragHandle
+        dragHandleProps={dragHandleProps}
+        label={`Drag ${threadDisplayTitle(thread.title)}`}
+        compact={compact}
+      />
       <Link
         to={thread.href}
         onClick={() => onSelect(thread)}
@@ -1587,7 +1751,7 @@ function ThreadRow({
             <span
               className={cn(
                 "flex min-w-0 items-center gap-2 text-[13px] leading-tight",
-                thread.unreadCount > 0 ? "font-semibold text-foreground" : "font-medium text-foreground/92",
+                emphasizeUnread ? "font-semibold text-foreground" : "font-medium text-foreground/92",
               )}
             >
               <span className="truncate">{threadDisplayTitle(thread.title)}</span>
@@ -1607,7 +1771,7 @@ function ThreadRow({
             <span
               className={cn(
                 "mt-0.5 block truncate text-[12px]",
-                thread.unreadCount > 0 ? "text-foreground/76" : "text-muted-foreground",
+                emphasizeUnread ? "text-foreground/76" : "text-muted-foreground",
               )}
             >
               {preview}
@@ -1734,7 +1898,7 @@ function SortableThreadSection({
   children,
 }: {
   id: string;
-  children: (dragHandleProps: Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">) => ReactNode;
+  children: (dragHandleProps: SortableDragHandleProps, dragging: boolean) => ReactNode;
 }) {
   const {
     attributes,
@@ -1766,18 +1930,20 @@ function SortableThreadSection({
         isDragging && "bg-[color:color-mix(in_oklab,var(--surface-active)_56%,transparent)] opacity-90 shadow-sm ring-1 ring-border/70",
       )}
     >
-      {children({ attributes, listeners })}
+      {children({ attributes, listeners }, isDragging)}
     </div>
   );
 }
 
 function SortableCustomThreadEntry({
   id,
+  insertionPlacement,
   children,
 }: {
   id: string;
+  insertionPlacement?: MessengerInsertionPlacement;
   children: (
-    dragHandleProps: Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">,
+    dragHandleProps: SortableDragHandleProps,
     dragging: boolean,
   ) => ReactNode;
 }) {
@@ -1806,8 +1972,9 @@ function SortableCustomThreadEntry({
         willChange: isDragging ? "transform" : undefined,
         zIndex: isDragging ? 20 : undefined,
       }}
-      className={cn("touch-none", isDragging && "relative")}
+      className={cn("relative touch-none", isDragging && "z-20")}
     >
+      <MessengerInsertionLine placement={insertionPlacement ?? null} />
       {children({ attributes, listeners }, isDragging)}
     </div>
   );
@@ -1864,9 +2031,16 @@ function chatConversationForThreadSummary(
   const runtimeAgentId = nonEmptyString(metadata.runtimeAgentId);
   const latestUserMessagePreview = nonEmptyString(metadata.latestUserMessagePreview);
   const isPinned = typeof thread.isPinned === "boolean" ? thread.isPinned : Boolean(conversation?.isPinned);
+  const sourceBadge = resolveSourceBadge(conversation, metadata);
+  const sourceMetadata = conversation?.sourceMetadata
+    ?? (sourceBadge?.key === "feishu" ? { source: "agent_integration", provider: "feishu" } : null);
+  const mutability = conversation?.mutability
+    ?? (sourceBadge?.key === "feishu" ? "external_bound_chat" : "native_chat");
   if (conversation) {
     return {
       ...conversation,
+      mutability,
+      sourceMetadata,
       title: thread.title,
       preferredAgentId: conversation.preferredAgentId ?? preferredAgentId,
       routedAgentId: conversation.routedAgentId ?? routedAgentId,
@@ -1888,6 +2062,7 @@ function chatConversationForThreadSummary(
     id: conversationId,
     orgId,
     status: "active",
+    mutability,
     title: thread.title,
     summary: null,
     latestReplyPreview: preview,
@@ -1920,6 +2095,7 @@ function chatConversationForThreadSummary(
       available: false,
       error: null,
     },
+    sourceMetadata,
     createdAt: activityAt,
     updatedAt: activityAt,
   };
@@ -1938,6 +2114,7 @@ interface OrganizedThreadSection {
   isPinned?: boolean;
   pending?: boolean;
   entries: OrganizedThreadEntry[];
+  childSections?: OrganizedThreadSection[];
 }
 
 function isPinnedEntry(entry: OrganizedThreadEntry) {
@@ -2029,6 +2206,24 @@ function sortCustomLayoutSections(sections: OrganizedThreadSection[], orderedSec
   return [
     ...applyManualCustomLayoutOrder(pinnedSections, orderedSectionKeys),
     ...applyManualCustomLayoutOrder(unpinnedSections, orderedSectionKeys),
+  ];
+}
+
+function applyManualCustomEntryOrder(entries: OrganizedThreadEntry[], orderedThreadKeys: string[]) {
+  if (orderedThreadKeys.length === 0) return entries;
+  const entryByKey = new Map(entries.map((entry) => [entry.thread.threadKey, entry]));
+  const manualEntries = orderedThreadKeys
+    .map((threadKey) => entryByKey.get(threadKey) ?? null)
+    .filter((entry): entry is OrganizedThreadEntry => Boolean(entry));
+  if (manualEntries.length === 0) return entries;
+
+  const manualThreadKeys = new Set(manualEntries.map((entry) => entry.thread.threadKey));
+  const firstManualBaseIndex = entries.findIndex((entry) => manualThreadKeys.has(entry.thread.threadKey));
+  if (firstManualBaseIndex === -1) return entries;
+  return [
+    ...entries.slice(0, firstManualBaseIndex).filter((entry) => !manualThreadKeys.has(entry.thread.threadKey)),
+    ...manualEntries,
+    ...entries.slice(firstManualBaseIndex).filter((entry) => !manualThreadKeys.has(entry.thread.threadKey)),
   ];
 }
 
@@ -2185,18 +2380,25 @@ export function MessengerContextSidebar() {
   const [renamingConversationId, setRenamingConversationId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [pendingChatRenameTitles, setPendingChatRenameTitles] = useState<Record<string, string>>({});
+  const [generatingChatTitleIds, setGeneratingChatTitleIds] = useState<Set<string>>(() => new Set());
   const [customGroupEditor, setCustomGroupEditor] = useState<CustomGroupEditorState | null>(null);
   const [customGroupRename, setCustomGroupRename] = useState<CustomGroupRenameState | null>(null);
   const [customGroupNameDraft, setCustomGroupNameDraft] = useState("");
   const [customGroupIconDraft, setCustomGroupIconDraft] = useState("folder");
   const [customGroupColorDraft, setCustomGroupColorDraft] = useState<CustomGroupColor | null>("amber");
   const [pendingCustomGroupIcons, setPendingCustomGroupIcons] = useState<Record<string, string | null>>({});
-  const [pendingCustomGroupMerges, setPendingCustomGroupMerges] = useState<Record<string, PendingCustomGroupMerge>>({});
+  const [generatingGroupTitleIds, setGeneratingGroupTitleIds] = useState<Set<string>>(() => new Set());
   const [draggingThreadId, setDraggingThreadId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [dragIntent, setDragIntent] = useState<MessengerDragIntent>(null);
   const [locallyReadThreadWatermarks, setLocallyReadThreadWatermarks] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [selectedReadEmphasisKey, setSelectedReadEmphasisKey] = useState<string | null>(null);
   const draggingThreadIdRef = useRef<string | null>(null);
   const dragOverIdRef = useRef<string | null>(null);
+  const dragIntentRef = useRef<MessengerDragIntent>(null);
+  const collapsedGroupOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const collapsedGroupOpenTargetRef = useRef<string | null>(null);
+  const selectedReadEmphasisTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [unreadScrollRequestId, setUnreadScrollRequestId] = useState(0);
   const [threadOrganizationRule, setThreadOrganizationRule] = useState<ThreadOrganizationRule>(() =>
     readThreadOrganizationRule(model.selectedOrganizationId),
@@ -2246,6 +2448,7 @@ export function MessengerContextSidebar() {
       activationConstraint: { distance: 5 },
     }),
   );
+
   const updateDraggingThreadId = useCallback((threadId: string | null) => {
     if (draggingThreadIdRef.current === threadId) return;
     draggingThreadIdRef.current = threadId;
@@ -2256,17 +2459,38 @@ export function MessengerContextSidebar() {
     dragOverIdRef.current = threadId;
     setDragOverId(threadId);
   }, []);
+  const updateDragIntent = useCallback((intent: MessengerDragIntent) => {
+    if (dragIntentRef.current === intent) return;
+    dragIntentRef.current = intent;
+    setDragIntent(intent);
+  }, []);
+  const clearCollapsedGroupOpenTimer = useCallback(() => {
+    if (!collapsedGroupOpenTimerRef.current) return;
+    clearTimeout(collapsedGroupOpenTimerRef.current);
+    collapsedGroupOpenTimerRef.current = null;
+    collapsedGroupOpenTargetRef.current = null;
+  }, []);
+  const holdSelectedReadEmphasis = useCallback((threadKey: string) => {
+    setSelectedReadEmphasisKey(threadKey);
+    if (selectedReadEmphasisTimerRef.current) {
+      clearTimeout(selectedReadEmphasisTimerRef.current);
+    }
+    selectedReadEmphasisTimerRef.current = setTimeout(() => {
+      selectedReadEmphasisTimerRef.current = null;
+      setSelectedReadEmphasisKey((current) => (current === threadKey ? null : current));
+    }, SELECTED_READ_EMPHASIS_HOLD_MS);
+  }, []);
   const resetThreadDragState = useCallback(() => {
+    clearCollapsedGroupOpenTimer();
     updateDraggingThreadId(null);
     updateDragOverId(null);
-  }, [updateDragOverId, updateDraggingThreadId]);
+    updateDragIntent(null);
+  }, [clearCollapsedGroupOpenTimer, updateDragIntent, updateDragOverId, updateDraggingThreadId]);
   const handleThreadSectionDragStart = useCallback((event: DragStartEvent) => {
     updateDraggingThreadId(String(event.active.id));
     updateDragOverId(null);
-  }, [updateDragOverId, updateDraggingThreadId]);
-  const handleThreadSectionDragOver = useCallback((event: DragOverEvent) => {
-    updateDragOverId(event.over ? String(event.over.id) : null);
-  }, [updateDragOverId]);
+    updateDragIntent(null);
+  }, [updateDragIntent, updateDragOverId, updateDraggingThreadId]);
 
   useEffect(() => {
     setThreadOrganizationRule(readThreadOrganizationRule(model.selectedOrganizationId));
@@ -2277,6 +2501,11 @@ export function MessengerContextSidebar() {
     setVisibleThreadGroupEntryLimits({});
     setPendingChatRenameTitles({});
     setLocallyReadThreadWatermarks(new Map());
+    setSelectedReadEmphasisKey(null);
+    if (selectedReadEmphasisTimerRef.current) {
+      clearTimeout(selectedReadEmphasisTimerRef.current);
+      selectedReadEmphasisTimerRef.current = null;
+    }
   }, [model.selectedOrganizationId]);
 
   useEffect(() => {
@@ -2360,10 +2589,11 @@ export function MessengerContextSidebar() {
   }, [model.selectedOrganizationId, queryClient, splitIssueNotifications]);
 
   const shouldLoadSidebarConversations = threadOrganizationRule === "project" || threadOrganizationRule === "agent";
+  const sidebarConversationLimit = 80;
 
   const chatsQuery = useQuery({
-    queryKey: queryKeys.chats.list(model.selectedOrganizationId ?? "__none__", "all"),
-    queryFn: () => chatsApi.list(model.selectedOrganizationId!, "all"),
+    queryKey: queryKeys.chats.listPreview(model.selectedOrganizationId ?? "__none__", "all", sidebarConversationLimit),
+    queryFn: () => chatsApi.list(model.selectedOrganizationId!, "all", { limit: sidebarConversationLimit }),
     enabled: !!model.selectedOrganizationId && shouldLoadSidebarConversations,
   });
 
@@ -2418,14 +2648,17 @@ export function MessengerContextSidebar() {
   }, [intelligenceProfilesQuery.data]);
 
   const customGroups = customGroupsQuery.data?.groups ?? [];
-  const pendingCustomGroupList = useMemo(
-    () => Object.values(pendingCustomGroupMerges).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
-    [pendingCustomGroupMerges],
-  );
   const defaultCustomGroupLayout = threadOrganizationRule === "latest" || threadOrganizationRule === "custom";
   const effectiveThreadOrganizationRule: ThreadOrganizationRule = defaultCustomGroupLayout
     ? "custom"
     : threadOrganizationRule;
+  useEffect(() => clearCollapsedGroupOpenTimer, [clearCollapsedGroupOpenTimer, effectiveThreadOrganizationRule, model.selectedOrganizationId]);
+  useEffect(() => () => {
+    if (selectedReadEmphasisTimerRef.current) {
+      clearTimeout(selectedReadEmphasisTimerRef.current);
+      selectedReadEmphasisTimerRef.current = null;
+    }
+  }, []);
   const customGroupBySectionKey = useMemo(() => {
     const map = new Map<string, MessengerCustomGroupWithEntries>();
     for (const group of customGroups) {
@@ -2479,20 +2712,14 @@ export function MessengerContextSidebar() {
         keys.add(entry.threadKey);
       }
     }
-    for (const group of pendingCustomGroupList) {
-      for (const threadKey of group.threadKeys) {
-        keys.add(threadKey);
-      }
-    }
     return keys;
-  }, [customGroups, pendingCustomGroupList]);
+  }, [customGroups]);
 
   const organizedThreadSections = useMemo(() => {
     const threadSummaries = splitIssueNotifications
       ? visibleThreadSummaries.filter((thread) => thread.threadKey !== "issues")
       : visibleThreadSummaries;
     if (effectiveThreadOrganizationRule === "custom") {
-      const threadSummaryByKey = new Map(threadSummaries.map((thread) => [thread.threadKey, thread]));
       const customEntriesByThreadKey = new Map<string, OrganizedThreadEntry>();
       const groupSections = customGroups.map((group) => {
         const entries = group.entries.map((entry) => {
@@ -2518,33 +2745,6 @@ export function MessengerContextSidebar() {
           entries,
         } satisfies OrganizedThreadSection;
       });
-      const pendingGroupSections = pendingCustomGroupList
-        .map((group): OrganizedThreadSection | null => {
-          const entries: OrganizedThreadEntry[] = group.threadKeys.flatMap((threadKey) => {
-            const thread = threadSummaryByKey.get(threadKey);
-            if (!thread) return [];
-            const conversationId = threadConversationId(thread.threadKey);
-            const loadedConversation = conversationId ? conversationsById.get(conversationId) ?? null : null;
-            const pendingTitle = conversationId ? pendingChatRenameTitles[conversationId] : undefined;
-            const displayThread = pendingTitle ? { ...thread, title: pendingTitle } : thread;
-            return [{
-              thread: displayThread,
-              conversation: model.selectedOrganizationId
-                ? chatConversationForThreadSummary(displayThread, model.selectedOrganizationId, loadedConversation)
-                : null,
-              customGroupId: group.id,
-            } satisfies OrganizedThreadEntry];
-          });
-          if (entries.length === 0) return null;
-          return {
-            key: pendingCustomGroupSectionKey(group.id),
-            label: group.name,
-            icon: group.icon,
-            entries,
-            pending: true,
-          } satisfies OrganizedThreadSection;
-        })
-        .filter((section): section is OrganizedThreadSection => Boolean(section));
       const ungroupedEntries = threadSummaries
         .filter((thread) => !customGroupedThreadKeys.has(thread.threadKey))
         .map((thread) => {
@@ -2568,6 +2768,7 @@ export function MessengerContextSidebar() {
       const pinnedEntries = allCustomEntries
         .filter((entry) => isPinnedEntry(entry) && entry.customGroupId === null)
         .sort(compareThreadEntries);
+      const orderedPinnedEntries = applyManualCustomEntryOrder(pinnedEntries, defaultThreadOrderKeys);
       const ungroupedSections = ungroupedEntries
         .filter((entry) => !isPinnedEntry(entry))
         .map((entry) => ({
@@ -2576,12 +2777,16 @@ export function MessengerContextSidebar() {
           entries: [entry],
         }) satisfies OrganizedThreadSection);
       const topLevelSections = sortCustomLayoutSections(
-        [...groupSections, ...pendingGroupSections, ...ungroupedSections].sort(compareCustomLayoutSections),
+        [...groupSections, ...ungroupedSections].sort(compareCustomLayoutSections),
         defaultThreadOrderKeys,
       );
+      const pinnedGroupSections = topLevelSections.filter((section) => section.isPinned);
+      const remainingTopLevelSections = topLevelSections.filter((section) => !section.isPinned);
       return [
-        ...(pinnedEntries.length > 0 ? [{ key: "custom:pinned", label: "Pinned", entries: pinnedEntries }] : []),
-        ...topLevelSections,
+        ...(pinnedGroupSections.length > 0 || orderedPinnedEntries.length > 0
+          ? [{ key: "custom:pinned", label: "Pinned", entries: orderedPinnedEntries, childSections: pinnedGroupSections }]
+          : []),
+        ...remainingTopLevelSections,
       ];
     }
     const entries = threadSummaries.map((thread) => {
@@ -2600,7 +2805,7 @@ export function MessengerContextSidebar() {
     return isManagedThreadGroupRule(effectiveThreadOrganizationRule)
       ? sortManagedThreadSections(sections, effectiveThreadOrganizationRule, projectOrderIds, threadSectionOrderIds)
       : sections;
-  }, [agentsById, conversationsById, customGroupedThreadKeys, customGroups, defaultThreadOrderKeys, effectiveThreadOrganizationRule, locallyReadThreadWatermarks, model.selectedOrganizationId, pendingChatRenameTitles, pendingCustomGroupList, projectOrderIds, threadSectionOrderIds, splitIssueNotifications, visibleThreadSummaries]);
+  }, [agentsById, conversationsById, customGroupedThreadKeys, customGroups, defaultThreadOrderKeys, effectiveThreadOrganizationRule, locallyReadThreadWatermarks, model.selectedOrganizationId, pendingChatRenameTitles, projectOrderIds, threadSectionOrderIds, splitIssueNotifications, visibleThreadSummaries]);
   const customEntryGroupByThreadKey = useMemo(() => {
     const map = new Map<string, string | null>();
     for (const group of customGroups) {
@@ -2617,6 +2822,29 @@ export function MessengerContextSidebar() {
     }
     return map;
   }, [customGroups, effectiveThreadOrganizationRule, organizedThreadSections]);
+  const renderedThreadCount = useMemo(() => (
+    organizedThreadSections.reduce((count, section) => count + section.entries.length, 0)
+  ), [organizedThreadSections]);
+  const shouldAutoLoadMoreThreadSummaries = renderedThreadCount < MESSENGER_AUTO_LOAD_RENDERED_THREAD_LIMIT;
+  const resolveCustomDragIntent = useCallback((activeId: string, overId: string | null): MessengerDragIntent => {
+    if (effectiveThreadOrganizationRule !== "custom" || !overId || activeId === overId) return null;
+    const activeIsThread = customEntryGroupByThreadKey.has(activeId);
+    if (!activeIsThread) {
+      return customGroupIdFromSectionKey(activeId) && customGroupIdFromSectionKey(overId)
+        ? "reorder-group"
+        : null;
+    }
+    const activeGroupId = customEntryGroupByThreadKey.get(activeId) ?? null;
+    const overEntryGroupId = customEntryGroupByThreadKey.has(overId)
+      ? customEntryGroupByThreadKey.get(overId) ?? null
+      : undefined;
+    const overGroupId = customGroupIdFromSectionKey(overId) ?? overEntryGroupId;
+    if (activeGroupId && overEntryGroupId === null) return "move-out-of-group";
+    if (overGroupId && activeGroupId !== overGroupId) return "move-into-group";
+    if (activeGroupId && overEntryGroupId && activeGroupId === overEntryGroupId) return "reorder-entry";
+    if (activeGroupId === null && overEntryGroupId === null) return "reorder-entry";
+    return null;
+  }, [customEntryGroupByThreadKey, effectiveThreadOrganizationRule]);
   const unreadThreadTargets = useMemo<UnreadThreadTarget[]>(() => {
     const targets: UnreadThreadTarget[] = [];
     for (const section of organizedThreadSections) {
@@ -2730,6 +2958,7 @@ export function MessengerContextSidebar() {
     const marker = `${orgId}:${thread.threadKey}:${readAt ?? "none"}`;
     if (markedThreadRef.current === marker) return;
     markedThreadRef.current = marker;
+    holdSelectedReadEmphasis(thread.threadKey);
 
     setLocallyReadThreadWatermarks((current) => {
       const nextWatermark = readAt instanceof Date ? readAt.toISOString() : readAt ?? "none";
@@ -2813,66 +3042,34 @@ export function MessengerContextSidebar() {
     },
   });
 
-  const createCustomGroupWithEntriesMutation = useMutation({
-    mutationFn: ({
-      name,
-      icon,
-      threadKeys,
-    }: {
-      name: string;
-      icon: string | null;
-      threadKeys: string[];
-      pendingGroupId?: string;
-      pendingCreatedAt?: string;
-    }) => {
-      if (!model.selectedOrganizationId) throw new Error("Organization is required to create a Messenger group");
-      return messengerApi.createCustomGroupWithEntries(model.selectedOrganizationId, { name, icon, threadKeys });
-    },
-    onMutate: ({ name, icon, threadKeys, pendingGroupId, pendingCreatedAt }) => {
-      if (!pendingGroupId) return;
-      setPendingCustomGroupMerges((current) => ({
-        ...current,
-        [pendingGroupId]: {
-          id: pendingGroupId,
-          name,
-          icon,
-          threadKeys,
-          createdAt: pendingCreatedAt ?? new Date().toISOString(),
-        },
-      }));
-    },
-    onSuccess: async (data: MessengerCustomGroupsResponse, variables) => {
-      if (model.selectedOrganizationId) {
-        queryClient.setQueryData(queryKeys.messenger.customGroups(model.selectedOrganizationId), data);
-      }
-      if (variables.pendingGroupId) {
-        setPendingCustomGroupMerges((current) => {
-          const next = { ...current };
-          delete next[variables.pendingGroupId!];
-          return next;
-        });
-      }
-      if (model.selectedOrganizationId) {
-        handleThreadOrganizationRuleChange("latest");
-      }
-      await refreshCustomGroups();
-    },
-    onError: (_error, variables) => {
-      if (!variables.pendingGroupId) return;
-      setPendingCustomGroupMerges((current) => {
-        const next = { ...current };
-        delete next[variables.pendingGroupId!];
-        return next;
-      });
-    },
-  });
-
   const updateCustomGroupMutation = useMutation({
     mutationFn: ({ groupId, data }: { groupId: string; data: { name?: string; icon?: string | null; collapsed?: boolean; pinned?: boolean; sortOrder?: number } }) => {
       if (!model.selectedOrganizationId) throw new Error("Organization is required to update a Messenger group");
       return messengerApi.updateCustomGroup(model.selectedOrganizationId, groupId, data);
     },
     onSuccess: refreshCustomGroups,
+  });
+
+  const regenerateCustomGroupTitleMutation = useMutation({
+    mutationFn: (groupId: string) => {
+      if (!model.selectedOrganizationId) throw new Error("Organization is required to regenerate a Messenger group title");
+      return messengerApi.regenerateCustomGroupTitle(model.selectedOrganizationId, groupId);
+    },
+    onMutate: (groupId) => {
+      setGeneratingGroupTitleIds((current) => {
+        const next = new Set(current);
+        next.add(groupId);
+        return next;
+      });
+    },
+    onSettled: async (_data, _error, groupId) => {
+      setGeneratingGroupTitleIds((current) => {
+        const next = new Set(current);
+        next.delete(groupId);
+        return next;
+      });
+      await refreshCustomGroups();
+    },
   });
 
   const separateCustomGroupMutation = useMutation({
@@ -2918,6 +3115,34 @@ export function MessengerContextSidebar() {
     onSuccess: refreshCustomGroups,
   });
 
+  const handleThreadSectionDragOver = useCallback((event: DragOverEvent) => {
+    const overId = event.over ? String(event.over.id) : null;
+    updateDragOverId(overId);
+    const activeId = String(event.active.id);
+    const nextIntent = resolveCustomDragIntent(activeId, overId);
+    updateDragIntent(nextIntent);
+
+    if (nextIntent !== "move-into-group" || !overId || effectiveThreadOrganizationRule !== "custom") {
+      clearCollapsedGroupOpenTimer();
+      return;
+    }
+
+    const overGroupId = customGroupIdFromSectionKey(overId) ?? customEntryGroupByThreadKey.get(overId) ?? null;
+    const group = overGroupId ? customGroups.find((candidate) => candidate.id === overGroupId) : null;
+    if (!group?.collapsed) {
+      clearCollapsedGroupOpenTimer();
+      return;
+    }
+    if (collapsedGroupOpenTargetRef.current === group.id && collapsedGroupOpenTimerRef.current) return;
+    clearCollapsedGroupOpenTimer();
+    collapsedGroupOpenTargetRef.current = group.id;
+    collapsedGroupOpenTimerRef.current = setTimeout(() => {
+      collapsedGroupOpenTimerRef.current = null;
+      collapsedGroupOpenTargetRef.current = null;
+      updateCustomGroupMutation.mutate({ groupId: group.id, data: { collapsed: false } });
+    }, 500);
+  }, [clearCollapsedGroupOpenTimer, customEntryGroupByThreadKey, customGroups, effectiveThreadOrganizationRule, resolveCustomDragIntent, updateCustomGroupMutation, updateDragIntent, updateDragOverId]);
+
   const handleThreadGroupToggle = (groupKey: string) => {
     if (effectiveThreadOrganizationRule === "custom") {
       const group = customGroupBySectionKey.get(groupKey);
@@ -2953,6 +3178,9 @@ export function MessengerContextSidebar() {
       const topLevelSectionKeys = organizedThreadSections
         .filter((section) => section.key !== "custom:pinned")
         .map((section) => section.key);
+      const pinnedThreadKeys = organizedThreadSections
+        .find((section) => section.key === "custom:pinned")
+        ?.entries.map((entry) => entry.thread.threadKey) ?? [];
       const persistTopLevelOrder = (sectionKeys: string[], oldIndex: number, newIndex: number) => {
         if (!defaultThreadOrderStorageKey) return;
         const nextOrderKeys = nextDefaultThreadOrderKeysAfterMove(sectionKeys, defaultThreadOrderKeys, oldIndex, newIndex);
@@ -2961,12 +3189,6 @@ export function MessengerContextSidebar() {
       };
       const activeIsThread = customEntryGroupByThreadKey.has(activeThreadKey);
       const overIsThread = customEntryGroupByThreadKey.has(overThreadKey);
-      const activeEntry = organizedThreadSections
-        .flatMap((section) => section.entries)
-        .find((entry) => entry.thread.threadKey === activeThreadKey) ?? null;
-      const overEntry = organizedThreadSections
-        .flatMap((section) => section.entries)
-        .find((entry) => entry.thread.threadKey === overThreadKey) ?? null;
       const activeGroupId = customEntryGroupByThreadKey.get(activeThreadKey) ?? null;
       const overEntryGroupId = overIsThread ? customEntryGroupByThreadKey.get(overThreadKey) ?? null : undefined;
       const overGroupId = customGroupIdFromSectionKey(overThreadKey) ?? overEntryGroupId;
@@ -2977,14 +3199,12 @@ export function MessengerContextSidebar() {
         && overEntryGroupId === null
         && activeThreadKey !== overThreadKey
       ) {
-        const threadKeys = [overThreadKey, activeThreadKey];
-        createCustomGroupWithEntriesMutation.mutate({
-          name: overEntry?.thread.title ? threadDisplayTitle(overEntry.thread.title) : "New group",
-          icon: composeCustomGroupIconValue("folder", "amber"),
-          threadKeys,
-          pendingGroupId: pendingCustomGroupId(threadKeys),
-          pendingCreatedAt: new Date().toISOString(),
-        });
+        const sectionKeys = pinnedThreadKeys.includes(activeThreadKey) && pinnedThreadKeys.includes(overThreadKey)
+          ? pinnedThreadKeys
+          : topLevelSectionKeys;
+        const oldIndex = sectionKeys.indexOf(activeThreadKey);
+        const newIndex = sectionKeys.indexOf(overThreadKey);
+        if (oldIndex !== -1 && newIndex !== -1) persistTopLevelOrder(sectionKeys, oldIndex, newIndex);
         return;
       }
       if (
@@ -3104,7 +3324,7 @@ export function MessengerContextSidebar() {
     if (projectOrderStorageKey) {
       writeProjectOrder(projectOrderStorageKey, nextProjectOrderIds);
     }
-  }, [assignCustomGroupEntryMutation, createCustomGroupWithEntriesMutation, customEntryGroupByThreadKey, defaultThreadOrderKeys, defaultThreadOrderStorageKey, effectiveThreadOrganizationRule, messengerThreadGroupOrderStorageKey, organizedThreadSections, projectOrderIds, projectOrderStorageKey, removeCustomGroupEntryMutation, reorderCustomGroupEntriesMutation, reorderCustomGroupsMutation, resetThreadDragState]);
+  }, [assignCustomGroupEntryMutation, customEntryGroupByThreadKey, defaultThreadOrderKeys, defaultThreadOrderStorageKey, effectiveThreadOrganizationRule, messengerThreadGroupOrderStorageKey, organizedThreadSections, projectOrderIds, projectOrderStorageKey, removeCustomGroupEntryMutation, reorderCustomGroupEntriesMutation, reorderCustomGroupsMutation, resetThreadDragState]);
 
   const handleShowMoreThreadSection = (section: OrganizedThreadSection, visibleCount: number) => {
     if (visibleCount < section.entries.length) {
@@ -3246,19 +3466,22 @@ export function MessengerContextSidebar() {
 
   const renderThreadEntry = (
     entry: OrganizedThreadEntry,
-    dragHandleProps?: Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">,
+    dragHandleProps?: SortableDragHandleProps,
     dragging = false,
   ) => {
     const { thread, conversation } = entry;
     const active = activeThreadKey === thread.threadKey;
+    const preserveUnreadEmphasis = selectedReadEmphasisKey === thread.threadKey;
     if (thread.kind === "chat" && conversation) {
       const agentId = resolveChatAgentId(conversation);
+      const localTitleMutationAllowed = !isFeishuBackedConversation(conversation);
       return (
         <ChatThreadRow
           key={thread.threadKey}
           conversation={conversation}
           agent={agentId ? agentsById.get(agentId) ?? null : null}
           agentId={agentId}
+          sourceBadge={resolveSourceBadge(conversation, thread.metadata)}
           href={thread.href}
           active={active}
           generating={isChatGenerationActive(conversation.id)}
@@ -3267,11 +3490,12 @@ export function MessengerContextSidebar() {
           renameDraft={renameDraft}
           onRenameDraftChange={setRenameDraft}
           onCommitRename={submitRename}
-          onStartRename={() => {
+          onStartRename={localTitleMutationAllowed ? () => {
             setRenamingConversationId(conversation.id);
             setRenameDraft(conversation.title);
-          }}
-          onRegenerateTitle={canRegenerateChatTitles ? () => regenerateTitleMutation.mutate(conversation.id) : undefined}
+          } : undefined}
+          onRegenerateTitle={canRegenerateChatTitles && localTitleMutationAllowed ? () => regenerateTitleMutation.mutate(conversation.id) : undefined}
+          titleGenerating={generatingChatTitleIds.has(conversation.id)}
           onFork={() => forkConversationMutation.mutate(conversation.id)}
           onArchive={() => {
             if (model.selectedOrganizationId) {
@@ -3295,6 +3519,7 @@ export function MessengerContextSidebar() {
               generating: isChatGenerationActive(conversation.id),
             });
           }}
+          archiveDeleteAllowed={localTitleMutationAllowed}
           onTogglePin={() => {
             if (model.selectedOrganizationId) {
               markMessengerChatPinnedInCache(queryClient, model.selectedOrganizationId, conversation.id, !conversation.isPinned);
@@ -3330,6 +3555,7 @@ export function MessengerContextSidebar() {
         thread={thread}
         active={active}
         density={threadDensity}
+        preserveUnreadEmphasis={preserveUnreadEmphasis}
         onTogglePin={() => {
           if (model.selectedOrganizationId) {
             markMessengerThreadPinnedInCache(queryClient, model.selectedOrganizationId, thread.threadKey, !thread.isPinned);
@@ -3355,34 +3581,56 @@ export function MessengerContextSidebar() {
 
   const renderThreadSection = (
     section: OrganizedThreadSection,
-    dragHandleProps?: Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">,
+    dragHandleProps?: SortableDragHandleProps,
+    draggingSection = false,
   ) => {
     const isManagedSection = isManagedThreadGroupRule(effectiveThreadOrganizationRule);
     const customGroup = effectiveThreadOrganizationRule === "custom" ? customGroupBySectionKey.get(section.key) ?? null : null;
-    const pendingCustomGroup = effectiveThreadOrganizationRule === "custom" && section.pending
-      ? pendingCustomGroupMerges[section.key.slice("pending-custom-group:".length)] ?? null
-      : null;
-    const displayedCustomGroup = customGroup ?? (pendingCustomGroup
-      ? {
-        id: pendingCustomGroup.id,
-        icon: pendingCustomGroup.icon,
-        sortOrder: 0,
-      }
-      : null);
+    const customGroupTitleGenerating = Boolean(customGroup && generatingGroupTitleIds.has(customGroup.id));
+    const displayedCustomGroup = customGroup;
     const collapsed = customGroup ? customGroup.collapsed : isManagedSection && collapsedThreadGroupKeys.has(section.key);
     const draggingEntryGroupId = draggingThreadId ? customEntryGroupByThreadKey.get(draggingThreadId) : undefined;
     const dragOverThisSection = dragOverId === section.key || section.entries.some((entry) => entry.thread.threadKey === dragOverId);
-    const isMergeTarget = effectiveThreadOrganizationRule === "custom"
+    const isMoveIntoGroupTarget = effectiveThreadOrganizationRule === "custom"
       && Boolean(displayedCustomGroup)
       && Boolean(draggingThreadId)
       && draggingEntryGroupId !== undefined
       && draggingEntryGroupId !== customGroup?.id
+      && dragIntent === "move-into-group"
       && dragOverThisSection;
     const isStandaloneDropTarget = effectiveThreadOrganizationRule === "custom"
       && !customGroup
       && section.label === null
       && dragOverThisSection
-      && draggingThreadId !== section.key;
+      && draggingThreadId !== section.key
+      && dragIntent === "move-out-of-group";
+    const resolveEntryInsertionPlacement = (threadKey: string): MessengerInsertionPlacement => {
+      if (!draggingThreadId || dragOverId !== threadKey || dragIntent !== "reorder-entry") return null;
+      if (!customGroup && section.label === null && section.entries.length === 1) {
+        const sectionKeys = organizedThreadSections
+          .filter((candidate) => candidate.key !== "custom:pinned")
+          .map((candidate) => candidate.key);
+        const activeIndex = sectionKeys.indexOf(draggingThreadId);
+        const overIndex = sectionKeys.indexOf(threadKey);
+        if (activeIndex === -1 || overIndex === -1 || activeIndex === overIndex) return null;
+        return activeIndex < overIndex ? "after" : "before";
+      }
+      const sectionKeys = section.entries.map((entry) => entry.thread.threadKey);
+      const activeIndex = sectionKeys.indexOf(draggingThreadId);
+      const overIndex = sectionKeys.indexOf(threadKey);
+      if (activeIndex === -1 || overIndex === -1 || activeIndex === overIndex) return null;
+      return activeIndex < overIndex ? "after" : "before";
+    };
+    const sectionInsertionPlacement: MessengerInsertionPlacement = (() => {
+      if (!draggingThreadId || dragOverId !== section.key || dragIntent !== "reorder-group") return null;
+      const sectionKeys = organizedThreadSections
+        .filter((candidate) => candidate.key !== "custom:pinned")
+        .map((candidate) => candidate.key);
+      const activeIndex = sectionKeys.indexOf(draggingThreadId);
+      const overIndex = sectionKeys.indexOf(section.key);
+      if (activeIndex === -1 || overIndex === -1 || activeIndex === overIndex) return null;
+      return activeIndex < overIndex ? "after" : "before";
+    })();
     const visibleCount = isManagedSection
       ? Math.max(
         visibleThreadGroupEntryLimits[section.key] ?? MANAGED_GROUP_INITIAL_VISIBLE_COUNT,
@@ -3406,22 +3654,41 @@ export function MessengerContextSidebar() {
       && !customGroup
       && (section.label === null || isPinnedCustomSection)
       && visibleEntries.length === 1;
+    const renderedChildSections = section.childSections?.length ? (
+      <div className="flex flex-col gap-1">
+        {section.childSections.map((childSection) => (
+          <div key={childSection.key} className="flex shrink-0 flex-col gap-1">
+            {renderThreadSection(childSection)}
+          </div>
+        ))}
+      </div>
+    ) : null;
     const renderedEntries = canSortCustomEntries ? (
       <SortableContext
         items={visibleEntries.map((entry) => entry.thread.threadKey)}
         strategy={verticalListSortingStrategy}
       >
         {visibleEntries.map((entry) => (
-          <SortableCustomThreadEntry key={entry.thread.threadKey} id={entry.thread.threadKey}>
+          <SortableCustomThreadEntry
+            key={entry.thread.threadKey}
+            id={entry.thread.threadKey}
+            insertionPlacement={resolveEntryInsertionPlacement(entry.thread.threadKey)}
+          >
             {(dragHandlePropsForEntry, dragging) => renderThreadEntry(entry, dragHandlePropsForEntry, dragging)}
           </SortableCustomThreadEntry>
         ))}
       </SortableContext>
     ) : (
-      visibleEntries.map((entry) => renderThreadEntry(entry, canDragStandaloneCustomEntry ? dragHandleProps : undefined))
+      visibleEntries.map((entry) => (
+        <div key={entry.thread.threadKey} className="relative">
+          <MessengerInsertionLine placement={resolveEntryInsertionPlacement(entry.thread.threadKey)} />
+          {renderThreadEntry(entry, canDragStandaloneCustomEntry ? dragHandleProps : undefined)}
+        </div>
+      ))
     );
     const sectionBody = (
       <>
+        {renderedChildSections}
         <div className="flex flex-col gap-1">
           {renderedEntries}
         </div>
@@ -3465,18 +3732,23 @@ export function MessengerContextSidebar() {
       return (
         <div
           data-testid={`messenger-thread-section-${sanitizeThreadKey(section.key)}`}
-          data-drag-merge-target={isMergeTarget ? "true" : undefined}
+          data-drag-move-target={isMoveIntoGroupTarget ? "true" : undefined}
+          data-drag-intent={isMoveIntoGroupTarget ? "move-into-group" : undefined}
           className={cn(
-            "group/custom-group mx-1.5 rounded-[calc(var(--radius-md)-1px)] border p-1.5 text-[color:var(--messenger-group-text)] shadow-[0_8px_20px_-18px_rgba(15,23,42,0.45)] transition-[background-color,border-color] duration-150 bg-[color:var(--messenger-group-bg)] border-[color:var(--messenger-group-border)] hover:bg-[color:var(--messenger-group-bg-hover)] dark:bg-[color:var(--messenger-group-bg-dark)] dark:text-[color:var(--messenger-group-text-dark)] dark:border-[color:var(--messenger-group-border-dark)] dark:hover:bg-[color:var(--messenger-group-bg-hover-dark)]",
-            isMergeTarget && "bg-[color:var(--messenger-group-bg-hover)] ring-2 ring-[color:color-mix(in_oklab,var(--messenger-group-text)_34%,transparent)]",
+            "group/custom-group relative mx-0.5 rounded-[calc(var(--radius-md)-1px)] border p-1 text-[color:var(--messenger-group-text)] shadow-[0_8px_20px_-18px_rgba(15,23,42,0.45)] transition-[background-color,border-color] duration-150 bg-[color:var(--messenger-group-bg)] border-[color:var(--messenger-group-border)] hover:bg-[color:var(--messenger-group-bg-hover)] dark:bg-[color:var(--messenger-group-bg-dark)] dark:text-[color:var(--messenger-group-text-dark)] dark:border-[color:var(--messenger-group-border-dark)] dark:hover:bg-[color:var(--messenger-group-bg-hover-dark)]",
+            isMoveIntoGroupTarget && "bg-[color:var(--messenger-group-bg-hover)] ring-2 ring-[color:color-mix(in_oklab,var(--messenger-group-text)_34%,transparent)]",
           )}
           style={customGroupStyle(displayedCustomGroup)}
         >
-          <div className="flex min-h-7 items-center gap-1.5">
+          <MessengerInsertionLine placement={sectionInsertionPlacement} tone="group" />
+          <div className="flex min-h-8 items-center gap-1.5">
+            <MessengerDragHandle
+              dragHandleProps={dragHandleProps}
+              label={`Drag group ${section.label}`}
+              compact
+            />
             <button
               type="button"
-              {...dragHandleProps?.attributes}
-              {...dragHandleProps?.listeners}
               aria-expanded={!collapsed}
               className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[calc(var(--radius-sm)-2px)] px-0.5 text-left text-[12px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
               onClick={() => handleThreadGroupToggle(section.key)}
@@ -3488,6 +3760,16 @@ export function MessengerContextSidebar() {
               )}
               <CustomGroupIcon icon={displayedCustomGroup.icon} />
               <span className="min-w-0 flex-1 truncate">{section.label}</span>
+              {customGroupTitleGenerating ? (
+                <span
+                  data-testid={`messenger-thread-section-${sanitizeThreadKey(section.key)}-title-generating`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/35 px-1.5 py-0.5 text-[10px] font-semibold text-current/75"
+                  aria-label="Generating group title"
+                >
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden />
+                  Naming
+                </span>
+              ) : null}
               {attentionCount > 0 ? (
                 <span
                   data-testid={`messenger-thread-section-${sanitizeThreadKey(section.key)}-attention-count`}
@@ -3497,6 +3779,14 @@ export function MessengerContextSidebar() {
                 </span>
               ) : null}
             </button>
+            {isMoveIntoGroupTarget ? (
+              <span
+                data-testid={`messenger-thread-section-${sanitizeThreadKey(section.key)}-drop-intent`}
+                className="shrink-0 rounded-full bg-white/45 px-1.5 py-0.5 text-[10px] font-semibold text-current/80"
+              >
+                Move into group
+              </span>
+            ) : null}
             {customGroup ? (
               <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -3512,6 +3802,17 @@ export function MessengerContextSidebar() {
                 <DropdownMenuItem onClick={() => handleRenameCustomGroup(customGroup)}>
                   <PencilLine className="h-4 w-4" />
                   Rename...
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={customGroupTitleGenerating}
+                  onClick={() => regenerateCustomGroupTitleMutation.mutate(customGroup.id)}
+                >
+                  {customGroupTitleGenerating ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-4 w-4" />
+                  )}
+                  Regenerate title
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={() => updateCustomGroupMutation.mutate({
@@ -3544,9 +3845,9 @@ export function MessengerContextSidebar() {
                       sortOrder: customGroup.sortOrder,
                     }))}
                   >
-                    <ProjectIconGrid
-                      icon={customGroupProjectIconName(pendingCustomGroupIcons[customGroup.id] ?? customGroup.icon)}
-                      ariaLabel="Group project icons"
+                    <CustomGroupIconPicker
+                      icon={pendingCustomGroupIcons[customGroup.id] ?? customGroup.icon}
+                      ariaLabel="Group icons"
                       onIconChange={(option) => updateCustomGroupIcon(customGroup, option)}
                     />
                   </DropdownMenuSubContent>
@@ -3585,10 +3886,10 @@ export function MessengerContextSidebar() {
             data-testid={sectionContentTestId}
             className={cn(
               "grid transition-[grid-template-rows,opacity,margin-top] duration-200 ease-out",
-              collapsed ? "mt-0 grid-rows-[0fr] opacity-0" : "mt-1 grid-rows-[1fr] opacity-100",
+              collapsed || draggingSection ? "mt-0 grid-rows-[0fr] opacity-0" : "mt-1 grid-rows-[1fr] opacity-100",
             )}
-            aria-hidden={collapsed ? "true" : undefined}
-            inert={collapsed ? true : undefined}
+            aria-hidden={collapsed || draggingSection ? "true" : undefined}
+            inert={collapsed || draggingSection ? true : undefined}
           >
             <div className="min-h-0 overflow-hidden">
               {sectionBody}
@@ -3602,8 +3903,16 @@ export function MessengerContextSidebar() {
       return (
         <div
           data-drag-drop-target="true"
-          className="rounded-[calc(var(--radius-md)-1px)] ring-2 ring-[color:color-mix(in_oklab,var(--accent-strong)_30%,transparent)] ring-offset-1 ring-offset-[color:var(--surface-page)] transition-[background-color,border-color] duration-150"
+          data-drag-intent="move-out-of-group"
+          className="relative rounded-[calc(var(--radius-md)-1px)] ring-2 ring-[color:color-mix(in_oklab,var(--accent-strong)_30%,transparent)] ring-offset-1 ring-offset-[color:var(--surface-page)] transition-[background-color,border-color] duration-150"
         >
+          <div className="pointer-events-none absolute -top-1 left-3 right-3 h-0.5 rounded-full bg-[color:var(--accent-strong)]" />
+          <div
+            data-testid={`messenger-thread-section-${sanitizeThreadKey(section.key)}-drop-intent`}
+            className="pointer-events-none absolute right-2 top-1 z-10 rounded-full bg-[color:color-mix(in_oklab,var(--surface-elevated)_94%,transparent)] px-1.5 py-0.5 text-[10px] font-semibold text-[color:var(--accent-strong)] shadow-sm"
+          >
+            Move out of group
+          </div>
           {sectionBody}
         </div>
       );
@@ -3621,9 +3930,10 @@ export function MessengerContextSidebar() {
                 {...dragHandleProps?.listeners}
                 data-testid={`messenger-thread-section-${sanitizeThreadKey(section.key)}`}
                 aria-expanded={!collapsed}
-                className="mx-1.5 flex min-h-8 items-center gap-1.5 rounded-[calc(var(--radius-sm)-1px)] px-1.5 py-1.5 text-left text-[11px] font-semibold text-muted-foreground/72 transition-[background-color,color] hover:bg-[color:color-mix(in_oklab,var(--surface-active)_54%,transparent)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+                className="relative mx-1.5 flex min-h-8 items-center gap-1.5 rounded-[calc(var(--radius-sm)-1px)] px-1.5 py-1.5 text-left text-[11px] font-semibold text-muted-foreground/72 transition-[background-color,color] hover:bg-[color:color-mix(in_oklab,var(--surface-active)_54%,transparent)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
                 onClick={() => handleThreadGroupToggle(section.key)}
               >
+                <MessengerInsertionLine placement={sectionInsertionPlacement} />
                 {collapsed ? (
                   <ChevronRight className="h-3 w-3 shrink-0" aria-hidden />
                 ) : (
@@ -3784,13 +4094,24 @@ export function MessengerContextSidebar() {
 
   const regenerateTitleMutation = useMutation({
     mutationFn: (chatId: string) => chatsApi.regenerateTitle(chatId),
+    onMutate: (chatId) => {
+      setGeneratingChatTitleIds((current) => {
+        const next = new Set(current);
+        next.add(chatId);
+        return next;
+      });
+    },
     onSuccess: async (conversation) => {
       if (model.selectedOrganizationId) {
         renameMessengerChatInCache(queryClient, model.selectedOrganizationId, conversation.id, conversation.title);
       }
-      await refreshChatViews(conversation.id);
     },
-    onError: async (_error, chatId) => {
+    onSettled: async (_data, _error, chatId) => {
+      setGeneratingChatTitleIds((current) => {
+        const next = new Set(current);
+        next.delete(chatId);
+        return next;
+      });
       await refreshChatViews(chatId);
     },
   });
@@ -4043,6 +4364,7 @@ export function MessengerContextSidebar() {
     const sentinel = loadMoreThreadSummariesRef.current;
     const root = sidebarScrollElementRef.current;
     if (!sentinel || !root) return;
+    if (!shouldAutoLoadMoreThreadSummaries) return;
     if (!model.hasMoreThreadSummaries || model.isFetchingMoreThreadSummaries || model.isLoading) return;
     if (typeof IntersectionObserver === "undefined") return;
 
@@ -4059,6 +4381,7 @@ export function MessengerContextSidebar() {
     model.isFetchingMoreThreadSummaries,
     model.isLoading,
     model.loadMoreThreadSummaries,
+    shouldAutoLoadMoreThreadSummaries,
     visibleThreadSummaries.length,
   ]);
 
@@ -4089,7 +4412,7 @@ export function MessengerContextSidebar() {
           name={customGroupNameDraft}
           icon={customGroupIconDraft}
           color={customGroupColorDraft}
-          pending={createCustomGroupMutation.isPending || createCustomGroupWithEntriesMutation.isPending || updateCustomGroupMutation.isPending}
+          pending={createCustomGroupMutation.isPending || updateCustomGroupMutation.isPending}
           onNameChange={setCustomGroupNameDraft}
           onIconChange={setCustomGroupIconDraft}
           onColorChange={setCustomGroupColorDraft}
@@ -4160,7 +4483,7 @@ export function MessengerContextSidebar() {
                 {organizedThreadSections.map((section) => (
                   sortableThreadSectionKeys.includes(section.key) ? (
                     <SortableThreadSection key={section.key} id={section.key}>
-                      {(dragHandleProps) => renderThreadSection(section, dragHandleProps)}
+                      {(dragHandleProps, draggingSection) => renderThreadSection(section, dragHandleProps, draggingSection)}
                     </SortableThreadSection>
                   ) : (
                     <div key={section.key} className="flex shrink-0 flex-col gap-1">
@@ -4189,6 +4512,15 @@ export function MessengerContextSidebar() {
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                 Loading more threads
               </span>
+            ) : !shouldAutoLoadMoreThreadSummaries ? (
+              <button
+                type="button"
+                data-testid="messenger-thread-page-load-more"
+                className="inline-flex h-7 items-center rounded-[calc(var(--radius-sm)-1px)] px-2 text-[11px] font-medium text-muted-foreground transition-[background-color,color] hover:bg-[color:var(--surface-active)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+                onClick={() => void model.loadMoreThreadSummaries()}
+              >
+                Load more threads
+              </button>
             ) : null}
           </div>
         ) : null}

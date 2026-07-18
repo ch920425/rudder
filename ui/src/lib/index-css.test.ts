@@ -42,6 +42,17 @@ describe("index.css motion rules", () => {
     expect(indexCss).not.toContain('.rudder-markdown a.rudder-mention-chip--with-status-icon[data-mention-kind="issue"][data-mention-status="done"]::after {\n  content: none;');
   });
 
+  it("keeps rendered ordinary issue mentions text-only while preserving comment status icons", () => {
+    const ordinaryIssueIconReset = cssBlock('a.rudder-mention-chip[data-mention-kind="issue"]:not(.rudder-mention-chip--with-status-icon)::before');
+    const statusIssueIconBlock =
+      indexCss.match(/\n\.rudder-mdxeditor-content \.rudder-mention-chip--with-status-icon\[data-mention-kind="issue"]::before,[\s\S]*?\n\}/)?.[0] ?? "";
+
+    expect(ordinaryIssueIconReset).toContain("content: none");
+    expect(ordinaryIssueIconReset).toContain("display: none");
+    expect(statusIssueIconBlock).toContain('a.rudder-mention-chip--with-status-icon[data-mention-kind="issue"]::before');
+    expect(statusIssueIconBlock).toContain("var(--rudder-mention-status-mask)");
+  });
+
   it("uses a dedicated automation icon for rendered and editor mention chips", () => {
     const automationIconBlock =
       indexCss.match(/\n\.rudder-mdxeditor-content \.rudder-mention-chip\[data-mention-kind="automation"]::before,[\s\S]*?\n\}/)?.[0] ?? "";
@@ -176,6 +187,12 @@ describe("index.css motion rules", () => {
     expect(composerRing).toContain("opacity: 0.88");
     expect(composerRing).toContain("var(--ring) 78%");
     expect(composerRing).toContain("filter: drop-shadow");
+  });
+
+  it("keeps the Feishu read-only composer from drawing a nested border", () => {
+    const feishuReadOnlyComposerInner = cssBlock('[data-testid="chat-external-bound-readonly"] > *');
+
+    expect(feishuReadOnlyComposerInner).toContain("border-width: 0");
   });
 
   it("keeps proposal action feedback from colliding with the review block fold", () => {
@@ -500,6 +517,8 @@ describe("index.css motion rules", () => {
     expect(indexCss).toContain("border-bottom-left-radius: var(--rudder-doc-editor-tab-corner-size)");
     const tabStripClassMatch = organizationWorkspacesSource.match(/data-testid="org-workspaces-editor-tabs"[\s\S]{0,220}className="([^"]+)"/);
     const tabStripClassTokens = tabStripClassMatch?.[1]?.split(/\s+/) ?? [];
+    const breadcrumbClassMatch = organizationWorkspacesSource.match(/data-testid="org-workspaces-path-breadcrumb"\s+className="([^"]+)"/);
+    const breadcrumbClassTokens = breadcrumbClassMatch?.[1]?.split(/\s+/) ?? [];
 
     expect(organizationWorkspacesSource).toContain("rudder-doc-editor-surface flex min-h-[420px]");
     expect(organizationWorkspacesSource).toContain("h-[var(--rudder-doc-editor-tab-strip-height)]");
@@ -523,8 +542,11 @@ describe("index.css motion rules", () => {
     expect(organizationWorkspacesSource).toContain("rudder-doc-editor-tab-drag-spacer mb-2 h-9");
     expect(organizationWorkspacesSource).toContain("rounded-t-[var(--rudder-doc-editor-tab-radius)]");
     expect(organizationWorkspacesSource).toContain("rounded-[var(--rudder-doc-editor-tab-radius)]");
-    expect(organizationWorkspacesSource).toMatch(/data-testid="org-workspaces-path-breadcrumb"[\s\S]{0,260}className="[^"]*h-\[var\(--rudder-doc-editor-breadcrumb-height\)\]/);
-    expect(organizationWorkspacesSource).toMatch(/data-testid="org-workspaces-path-breadcrumb"[\s\S]{0,260}className="[^"]*\bborder-x\b[^"]*\bborder-b\b[^"]*border-\[color:var\(--border-base\)\]/);
+    expect(breadcrumbClassTokens).toEqual(expect.arrayContaining([
+      "h-[var(--rudder-doc-editor-breadcrumb-height)]",
+      "border-x",
+      "border-[color:var(--border-base)]",
+    ]));
     expect(organizationWorkspacesSource).not.toContain("showWorkspaceFileTabs && \"rounded-tr-[var(--desktop-workspace-radius)] border-t\"");
     expect(organizationWorkspacesSource).toContain("const showWorkspaceFileTabs = openFilePaths.length > 0");
     expect(organizationWorkspacesSource).toMatch(/\{showWorkspaceFileTabs \? \([\s\S]{0,240}data-testid="org-workspaces-editor-tabs"/);

@@ -12,20 +12,22 @@ work is not only "run a command"; it is a governed loop:
 Goal -> Issue -> Agent run -> Review -> Feedback -> Learning -> Better future runs
 ```
 
-Runtime-owned heartbeat prompts provide the fixed heartbeat execution flow for
-timed wakeups, assignment wakes, reviewer wakes, mention wakes, passive
-follow-up, and review close-out. Use this skill when that flow, a chat/manual
-context, or your own investigation needs Rudder control-plane details:
+Runtime-owned heartbeat prompts provide the fixed heartbeat execution flow only
+for heartbeat scene runs. Issue, review, chat, and automation runs still use
+this skill for Rudder control-plane details when needed. Use this skill when a
+heartbeat flow, issue/review/chat/automation context, or your own investigation
+needs Rudder control-plane details:
 ownership, checkout, approvals, comments, reviews, Library handoffs, and
 organization-skill operations.
 
 ## Control-Plane Interface
 
-- Use `rudder ... --json` for normal control-plane work. CLI output renders IDs as short IDs by default; `rudder runs ...` commands accept short run IDs. Add `--full-ids` only for debugging or compatibility checks that need raw UUIDs.
-- Use `rudder agent capabilities --json` when you need machine-readable discovery of supported commands.
-- Use `references/cli-reference.md` for the stable command catalog.
+- Prefer first-party Rudder MCP tools for normal control-plane work when the runtime exposes them. Tool names use the stable `rudder_<capability_id>` shape, for example `rudder_issue_checkout`.
+- Use `rudder ... --json` as the compatibility fallback when MCP is unavailable or a Rudder MCP tool returns a transport/configuration error. CLI output renders IDs as short IDs by default; `rudder runs ...` commands accept short run IDs. Add `--full-ids` only for debugging or compatibility checks that need raw UUIDs.
+- Use `rudder agent capabilities --json` when you need machine-readable discovery of supported CLI commands and first-party MCP tools.
+- Use `references/cli-reference.md` for the stable MCP + CLI fallback catalog.
 - Treat `references/api-reference.md` as **internal/debug/compatibility** documentation, not the normal agent interface. API fallback is allowed only when a CLI command exits nonzero with a diagnostic error, or when a runtime/packaging bug makes a required `rudder ... --json` command return exit 0 with empty stdout; record that fallback in the issue comment or run notes.
-- If a remote runtime wake text explicitly says **HTTP compatibility mode**, follow that wake text for that run. Otherwise use the CLI.
+- If a remote runtime wake text explicitly says **HTTP compatibility mode**, follow that wake text for that run. Otherwise use Rudder MCP tools first, then CLI fallback.
 
 ## Control-Plane Rails
 
@@ -42,8 +44,8 @@ organization-skill operations.
   implement, modify files, close the issue, or take ownership, respond to the
   comment's actual content instead of broadening the wake into issue execution.
 - Always communicate before exit on active work, except blocked issues with no new context.
-- Treat `issue_passive_followup` as close-out governance, not a fresh assignment.
-- Treat `issue_review_closeout_missing` as review close-out governance.
+- Treat `issue_passive_followup` as issue follow-up, not a fresh assignment.
+- Treat `issue_review_closeout_missing` as review follow-up.
 - A reviewer does not take over implementation unless explicitly asked.
 - Do not rely on free-form accept/reject text as the durable review outcome.
 - A reviewer request for changes must use `rudder issue review --decision request_changes`, not only a reject comment.
@@ -161,7 +163,7 @@ Important files and conventions:
 - If you encounter older `library-file://...` or `library-doc://...` links, treat them as legacy Rudder Library references. Prefer project Library resources going forward.
 - If you need broader org-wide resources, query the org resource catalog or inspect Library files explicitly instead of assuming they are already in the prompt.
 - Use Workspaces for disk-backed shared files and skill packages.
-- In local trusted runs, durable generated project work files belong under `$RUDDER_PROJECT_LIBRARY_ROOT`. Use `$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>` only when asking Rudder for a renderable reference. Use `/tmp` only for transient scratch files and temporary verification files.
+- In local trusted runs with project context, durable generated project work files belong under `$RUDDER_PROJECT_LIBRARY_ROOT`. Use `$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>` only when asking Rudder for a renderable reference. When there is no project context, write durable generated chat/work artifacts under the organization Library artifacts fallback `$RUDDER_ORG_WORKSPACE_ROOT/artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>` and cite the product locator `library:artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>`. Do not choose an existing project, such as Getting Started, just to obtain a project Library path. Use `/tmp` only for transient scratch files and temporary verification files.
 - If a `resources.md` file exists, treat it like a normal workspace file rather than a reserved Rudder surface.
 - Agent-specific files live under `workspaces/agents/<workspace-key>/...`.
 - New projects do not create or configure their own workspace roots.
@@ -218,7 +220,9 @@ Do not fall back to raw `curl` for this workflow in local adapters or packaged d
 
 If asked to make or revise durable project work files, use the Library as a local file workspace. In local trusted runs with project context, write files directly under `$RUDDER_PROJECT_LIBRARY_ROOT` with normal filesystem tools. `library:projects/<project-key>/...` is the Rudder product locator for those files, not the Markdown link syntax and not a reason to route ordinary local edits through the CLI.
 
-When you need to cite a Library file in a chat reply, issue comment, review, blocker, or done comment, use the `markdownLink` returned by `rudder library file ref "$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>" --json`. Do not hand-write `library-entry://...` URLs.
+If there is no project context, write durable generated chat/work artifacts under the organization Library artifacts fallback instead: `$RUDDER_ORG_WORKSPACE_ROOT/artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>`, with product locator `library:artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>`. Use the current date and a concise slug of the current chat/thread title for `<conversation-title>`. Do not choose an existing project, such as Getting Started, just to obtain a project Library path.
+
+When you need to cite a Library file in a chat reply, issue comment, review, blocker, or done comment, use the `markdownLink` returned by `rudder library file ref "$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>" --json` with project context, or `rudder library file ref "artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>" --json` without project context. Do not hand-write `library-entry://...` URLs.
 
 Strong Library links look like normal Markdown. The stable Library entry id is
 the identity; Rudder may add a `p` query parameter as a synchronous path hint so
@@ -245,7 +249,7 @@ The `ref`, `put`, and `get` JSON responses include:
   Rudder-generated `?p=<url-encoded-path-hint>`
 - `markdownLink`: the Markdown link to paste into the comment body
 
-For close-out comments, copy `markdownLink` from the JSON response into your temporary Markdown comment file and post that link as the Rudder-visible handoff checkpoint. Direct filesystem writes are not complete handoff evidence until the file is cited with the returned `markdownLink`. The `ref` argument is a Library-relative path such as `$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>`, not the absolute `$RUDDER_PROJECT_LIBRARY_ROOT/...` filesystem path. If `$RUDDER_PROJECT_LIBRARY_ROOT` is unset or inaccessible, use `rudder library file get/put "$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>"` as the remote or restricted runtime fallback. Use older `library-file://...` links only when you are preserving or reading legacy content that has no `libraryEntryId`.
+For close-out comments, copy `markdownLink` from the JSON response into your temporary Markdown comment file and post that link as the Rudder-visible handoff checkpoint. Direct filesystem writes are not complete handoff evidence until the file is cited with the returned `markdownLink`. The `ref` argument is a Library-relative path such as `$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>` or `artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>`, not an absolute filesystem path. If `$RUDDER_PROJECT_LIBRARY_ROOT` is unset or inaccessible but `$RUDDER_PROJECT_LIBRARY_PATH` exists, use `rudder library file get/put "$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>"` as the remote or restricted runtime fallback. If there is no project context, use the organization artifacts fallback path instead. Use older `library-file://...` links only when you are preserving or reading legacy content that has no `libraryEntryId`.
 
 Planning rules:
 

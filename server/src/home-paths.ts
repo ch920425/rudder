@@ -4,6 +4,7 @@ import {
   resolveOrganizationLegacyStorageKey,
   resolveOrganizationStorageKey,
 } from "@rudderhq/agent-runtime-utils";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,47 @@ import { type AgentWorkspaceLocator, resolveStoredOrDerivedAgentWorkspaceKey } f
 const DEFAULT_INSTANCE_ID = "default";
 const INSTANCE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 const FRIENDLY_PATH_SEGMENT_RE = /[^a-zA-Z0-9._-]+/g;
+const WORKSPACE_PERMISSION_ERROR_CODES = new Set(["EACCES", "EPERM", "EROFS"]);
+const ORGANIZATION_WORKSPACE_MAP_FILE = ".rudder-organizations.json";
+const RESERVED_ORGANIZATION_WORKSPACE_NAMES = new Set([
+  ORGANIZATION_WORKSPACE_MAP_FILE,
+  ".rudder",
+  "backups",
+  "data",
+  "instances",
+  "runtimes",
+]);
+let organizationWorkspaceMapUpdateQueue: Promise<unknown> = Promise.resolve();
+
+type OrganizationWorkspaceLocator = {
+  id: string;
+  name?: string | null;
+  urlKey?: string | null;
+};
+
+type OrganizationWorkspaceMapRecord = {
+  instanceId: string;
+  orgId: string;
+  folderName: string;
+  orgName?: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+type OrganizationWorkspaceMappingState = {
+  record: OrganizationWorkspaceMapRecord;
+  created: boolean;
+};
+
+type OrganizationWorkspaceMapFile = {
+  version: 1;
+  organizations: OrganizationWorkspaceMapRecord[];
+};
+
+type OrganizationWorkspaceMapFileState = {
+  map: OrganizationWorkspaceMapFile;
+  exists: boolean;
+};
 
 function expandHomePrefix(value: string): string {
   if (value === "~") return os.homedir();
@@ -91,10 +133,55 @@ function resolveAgentWorkspacePathSegment(agent: string | AgentWorkspaceLocator)
 }
 
 export function resolveOrganizationWorkspaceRoot(orgId: string): string {
+  const normalizedOrgId = resolveOrganizationStorageKey(orgId);
+  if (usesFriendlyOrganizationWorkspaceHome()) {
+    return path.resolve(
+      resolveOrganizationWorkspaceHomeDir(),
+      readOrganizationWorkspaceFolderName(orgId) ?? normalizedOrgId,
+    );
+  }
   return path.resolve(
-    resolveOrganizationRoot(orgId),
+    resolveOrganizationWorkspaceHomeDir(),
+    normalizedOrgId,
     "workspaces",
   );
+}
+
+export function resolveLegacyOrganizationWorkspaceRoot(orgId: string): string {
+  return path.resolve(resolveOrganizationRoot(orgId), "workspaces");
+}
+
+export function resolvePreviousDocumentsOrganizationWorkspaceRoot(orgId: string): string {
+  const baseDir = process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME?.trim()
+    ? resolveOrganizationWorkspaceHomeDir()
+    : path.resolve(os.homedir(), "Documents", "Rudder");
+  return path.resolve(
+    baseDir,
+    "instances",
+    resolveRudderInstanceId(),
+    "organizations",
+    resolveOrganizationStorageKey(orgId),
+    "workspaces",
+  );
+}
+
+export function resolveOrganizationWorkspaceHomeDir(): string {
+  const envHome = process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME?.trim();
+  if (envHome) return path.resolve(expandHomePrefix(envHome));
+
+  if (process.env.RUDDER_HOME?.trim()) {
+    return path.resolve(resolveRudderInstanceRoot(), "organizations");
+  }
+
+  return path.resolve(os.homedir(), "Documents", "Rudder");
+}
+
+function usesFriendlyOrganizationWorkspaceHome(): boolean {
+  return Boolean(process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME?.trim()) || !process.env.RUDDER_HOME?.trim();
+}
+
+export function resolveOrganizationWorkspaceMapPath(): string {
+  return path.resolve(resolveOrganizationWorkspaceHomeDir(), ORGANIZATION_WORKSPACE_MAP_FILE);
 }
 
 export function resolveDefaultAgentWorkspaceDir(orgId: string, agent: string | AgentWorkspaceLocator): string {
@@ -172,25 +259,99 @@ export function resolveManagedOrganizationCodebaseDir(input: {
   );
 }
 
-export async function ensureOrganizationWorkspaceLayout(orgId: string): Promise<{
+export async function ensureOrganizationWorkspaceLayout(org: string | OrganizationWorkspaceLocator): Promise<{
   root: string;
   agentsDir: string;
   skillsDir: string;
   projectsDir: string;
 }> {
+  const orgId = typeof org === "string" ? org : org.id;
   await migrateOrganizationStorageRoot(orgId);
+  let mappingState: OrganizationWorkspaceMappingState | null = null;
+  if (typeof org !== "string") {
+    mappingState = await ensureOrganizationWorkspaceMapping(org);
+  } else if (usesFriendlyOrganizationWorkspaceHome()) {
+    const map = await readOrganizationWorkspaceMapFile();
+    const existing = findOrganizationWorkspaceMapRecord(map, orgId);
+    if (existing) {
+      mappingState = { record: existing, created: false };
+    }
+  }
+  await migrateOrganizationWorkspaceRoot(orgId, {
+    failIfMappedFolderMissing: Boolean(mappingState && !mappingState.created),
+  });
 
   const root = resolveOrganizationWorkspaceRoot(orgId);
   const agentsDir = resolveOrganizationAgentsDir(orgId);
   const skillsDir = resolveOrganizationSkillsDir(orgId);
   const projectsDir = resolveOrganizationProjectsDir(orgId);
-  await Promise.all([
-    fs.mkdir(root, { recursive: true }),
-    fs.mkdir(agentsDir, { recursive: true }),
-    fs.mkdir(skillsDir, { recursive: true }),
-    fs.mkdir(projectsDir, { recursive: true }),
-  ]);
+  try {
+    await Promise.all([
+      fs.mkdir(root, { recursive: true }),
+      fs.mkdir(agentsDir, { recursive: true }),
+      fs.mkdir(skillsDir, { recursive: true }),
+      fs.mkdir(projectsDir, { recursive: true }),
+    ]);
+  } catch (error) {
+    if (isPermissionError(error)) {
+      throw new Error(formatOrganizationWorkspacePermissionMessage({
+        operation: "create",
+        code: errorCode(error),
+        legacyRootPath: resolveLegacyOrganizationWorkspaceRoot(orgId),
+        canonicalRootPath: root,
+      }), { cause: error });
+    }
+    throw error;
+  }
   return { root, agentsDir, skillsDir, projectsDir };
+}
+
+async function ensureOrganizationWorkspaceMapping(org: OrganizationWorkspaceLocator): Promise<OrganizationWorkspaceMappingState | null> {
+  if (!usesFriendlyOrganizationWorkspaceHome()) return null;
+  return await updateOrganizationWorkspaceMap(async () => {
+    const orgId = validatePathSegment(org.id, "org id");
+    const homeDir = resolveOrganizationWorkspaceHomeDir();
+    const mapPath = resolveOrganizationWorkspaceMapPath();
+    await fs.mkdir(homeDir, { recursive: true });
+
+    const now = new Date().toISOString();
+    const mapState = await readOrganizationWorkspaceMapFileState();
+    const map = mapState.map;
+    const existing = findOrganizationWorkspaceMapRecord(map, orgId);
+    if (existing) {
+      existing.orgName = org.name ?? existing.orgName ?? null;
+      existing.updatedAt = now;
+      await writeOrganizationWorkspaceMapFile(mapPath, map);
+      return { record: existing, created: false };
+    }
+
+    const folderName = await allocateOrganizationWorkspaceFolderName({
+      homeDir,
+      map,
+      orgId,
+      orgName: org.name,
+      orgUrlKey: org.urlKey,
+      allowExistingBaseDirectory: !mapState.exists,
+    });
+    const record: OrganizationWorkspaceMapRecord = {
+      instanceId: resolveRudderInstanceId(),
+      orgId,
+      folderName,
+      orgName: org.name ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    map.organizations.push(record);
+    await writeOrganizationWorkspaceMapFile(mapPath, map);
+    return { record, created: true };
+  });
+}
+
+async function updateOrganizationWorkspaceMap<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = organizationWorkspaceMapUpdateQueue.catch(() => {});
+  const current = previous.then(fn, fn);
+  organizationWorkspaceMapUpdateQueue = current.catch(() => {});
+  return await current;
 }
 
 export async function migrateOrganizationStorageRoot(orgId: string): Promise<{
@@ -274,14 +435,116 @@ export async function migrateOrganizationStorageRoot(orgId: string): Promise<{
   };
 }
 
+export async function migrateOrganizationWorkspaceRoot(orgId: string, options?: {
+  failIfMappedFolderMissing?: boolean;
+}): Promise<{
+  canonicalRootPath: string;
+  legacyRootPath: string;
+  migrated: boolean;
+  mergedIntoExistingTarget: boolean;
+  skippedBecauseTargetExists: boolean;
+}> {
+  const canonicalRootPath = resolveOrganizationWorkspaceRoot(orgId);
+  const legacyRootPath = resolveLegacyOrganizationWorkspaceRoot(orgId);
+  const previousDocumentsRootPath = resolvePreviousDocumentsOrganizationWorkspaceRoot(orgId);
+  const legacyRootPaths = [...new Set([previousDocumentsRootPath, legacyRootPath])].filter((candidate) =>
+    path.resolve(candidate) !== path.resolve(canonicalRootPath)
+  );
+  if (legacyRootPaths.length === 0) {
+    return {
+      canonicalRootPath,
+      legacyRootPath,
+      migrated: false,
+      mergedIntoExistingTarget: false,
+      skippedBecauseTargetExists: false,
+    };
+  }
+
+  let migrated = false;
+  let mergedIntoExistingTarget = false;
+  let skippedBecauseTargetExists = false;
+  let firstLegacyRootPath = legacyRootPaths[0] ?? legacyRootPath;
+  let migratedFromRootPath = firstLegacyRootPath;
+
+  for (const candidateLegacyRootPath of legacyRootPaths) {
+    firstLegacyRootPath = firstLegacyRootPath || candidateLegacyRootPath;
+    const legacyExists = await directoryExists(candidateLegacyRootPath);
+    if (!legacyExists) continue;
+
+    const canonicalExists = await directoryExists(canonicalRootPath);
+    try {
+      if (canonicalExists) {
+        await assertCanMergeDirectoryContents(candidateLegacyRootPath, canonicalRootPath);
+        await mergeDirectoryContents(candidateLegacyRootPath, canonicalRootPath);
+        await fs.rmdir(candidateLegacyRootPath);
+        migrated = true;
+        migratedFromRootPath = candidateLegacyRootPath;
+        mergedIntoExistingTarget = true;
+        continue;
+      }
+
+      await fs.mkdir(path.dirname(canonicalRootPath), { recursive: true });
+      await movePath(candidateLegacyRootPath, canonicalRootPath);
+      migrated = true;
+      migratedFromRootPath = candidateLegacyRootPath;
+    } catch (error) {
+      if (isPermissionError(error)) {
+        throw new Error(formatOrganizationWorkspacePermissionMessage({
+          operation: "migrate",
+          code: errorCode(error),
+          legacyRootPath: candidateLegacyRootPath,
+          canonicalRootPath,
+        }), { cause: error });
+      }
+      const code = errorCode(error);
+      if (code === "ENOENT") {
+        continue;
+      }
+      if (code === "EEXIST") {
+        skippedBecauseTargetExists = true;
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  if (!migrated && !skippedBecauseTargetExists) {
+    if (options?.failIfMappedFolderMissing && !(await directoryExists(canonicalRootPath))) {
+      throw new Error([
+        "Rudder could not find the mapped organization Library folder.",
+        `Expected: ${canonicalRootPath}.`,
+        `Mapping: ${resolveOrganizationWorkspaceMapPath()}.`,
+        "If the folder was renamed or moved manually, restore the folder name or restore this organization from a workspace backup.",
+      ].join(" "));
+    }
+    return {
+      canonicalRootPath,
+      legacyRootPath: firstLegacyRootPath,
+      migrated: false,
+      mergedIntoExistingTarget: false,
+      skippedBecauseTargetExists: false,
+    };
+  }
+
+  return {
+    canonicalRootPath,
+    legacyRootPath: migrated ? migratedFromRootPath : firstLegacyRootPath,
+    migrated,
+    mergedIntoExistingTarget,
+    skippedBecauseTargetExists,
+  };
+}
+
 export async function reconcileOrganizationStorageRoots(
-  liveOrgIds: readonly string[],
+  liveOrganizations: readonly (string | OrganizationWorkspaceLocator)[],
 ): Promise<{
   migrations: Array<Awaited<ReturnType<typeof migrateOrganizationStorageRoot>>>;
   pruned: Awaited<ReturnType<typeof pruneOrphanedOrganizationStorage>>;
 }> {
+  const liveOrgIds = liveOrganizations.map((org) => typeof org === "string" ? org : org.id);
   assertUniqueOrganizationStorageKeys(liveOrgIds);
   const migrations = await Promise.all(liveOrgIds.map((orgId) => migrateOrganizationStorageRoot(orgId)));
+  await Promise.all(liveOrganizations.map((org) => typeof org === "string" ? null : ensureOrganizationWorkspaceLayout(org)));
   const pruned = await pruneOrphanedOrganizationStorage(liveOrgIds);
   return { migrations, pruned };
 }
@@ -373,25 +636,143 @@ function sanitizeFriendlyPathSegment(value: string | null | undefined, fallback 
   return sanitized || fallback;
 }
 
+function sanitizeOrganizationWorkspaceFolderName(value: string | null | undefined, fallback: string): string {
+  const sanitized = sanitizeFriendlyPathSegment(value, fallback)
+    .replace(/[.]+$/g, "")
+    .toLowerCase();
+  const normalized = sanitized && !RESERVED_ORGANIZATION_WORKSPACE_NAMES.has(sanitized)
+    ? sanitized
+    : fallback;
+  return normalized || fallback;
+}
+
+async function readOrganizationWorkspaceMapFileState(): Promise<OrganizationWorkspaceMapFileState> {
+  const mapPath = resolveOrganizationWorkspaceMapPath();
+  try {
+    const raw = await fs.readFile(mapPath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<OrganizationWorkspaceMapFile>;
+    if (parsed.version !== 1 || !Array.isArray(parsed.organizations)) {
+      throw new Error(
+        `Invalid organization workspace mapping file at ${mapPath}. Restore the mapping file or restore organizations from workspace backups before starting Rudder.`,
+      );
+    }
+    return {
+      exists: true,
+      map: {
+        version: 1,
+        organizations: parsed.organizations.filter((entry): entry is OrganizationWorkspaceMapRecord =>
+          typeof entry === "object"
+          && entry !== null
+          && typeof entry.instanceId === "string"
+          && typeof entry.orgId === "string"
+          && typeof entry.folderName === "string"
+          && typeof entry.createdAt === "string"
+          && typeof entry.updatedAt === "string"
+        ),
+      },
+    };
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return { exists: false, map: { version: 1, organizations: [] } };
+    throw error;
+  }
+}
+
+async function readOrganizationWorkspaceMapFile(): Promise<OrganizationWorkspaceMapFile> {
+  return (await readOrganizationWorkspaceMapFileState()).map;
+}
+
+function findOrganizationWorkspaceMapRecord(
+  map: OrganizationWorkspaceMapFile,
+  orgId: string,
+): OrganizationWorkspaceMapRecord | undefined {
+  return map.organizations.find((entry) => entry.instanceId === resolveRudderInstanceId() && entry.orgId === orgId);
+}
+
+function readOrganizationWorkspaceFolderName(orgId: string): string | null {
+  if (!usesFriendlyOrganizationWorkspaceHome()) return null;
+  try {
+    const raw = fsSync.readFileSync(resolveOrganizationWorkspaceMapPath(), "utf8");
+    const parsed = JSON.parse(raw) as Partial<OrganizationWorkspaceMapFile>;
+    if (parsed.version !== 1 || !Array.isArray(parsed.organizations)) return null;
+    const record = parsed.organizations.find((entry) =>
+      typeof entry === "object"
+      && entry !== null
+      && entry.instanceId === resolveRudderInstanceId()
+      && entry.orgId === orgId
+      && typeof entry.folderName === "string"
+    );
+    return record?.folderName ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeOrganizationWorkspaceMapFile(
+  mapPath: string,
+  map: OrganizationWorkspaceMapFile,
+): Promise<void> {
+  const tempPath = `${mapPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  await fs.mkdir(path.dirname(mapPath), { recursive: true });
+  await fs.writeFile(tempPath, `${JSON.stringify(map, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await fs.rename(tempPath, mapPath);
+}
+
+async function allocateOrganizationWorkspaceFolderName(input: {
+  homeDir: string;
+  map: OrganizationWorkspaceMapFile;
+  orgId: string;
+  orgName?: string | null;
+  orgUrlKey?: string | null;
+  allowExistingBaseDirectory?: boolean;
+}): Promise<string> {
+  const fallback = resolveOrganizationStorageKey(input.orgId);
+  const base = sanitizeOrganizationWorkspaceFolderName(input.orgName ?? input.orgUrlKey, fallback);
+  const usedFolders = new Set(
+    input.map.organizations
+      .filter((entry) => entry.instanceId === resolveRudderInstanceId() && entry.orgId !== input.orgId)
+      .map((entry) => entry.folderName),
+  );
+  for (let attempt = 1; attempt < 10000; attempt += 1) {
+    const folderName = attempt === 1 ? base : `${base}-${attempt}`;
+    if (usedFolders.has(folderName)) continue;
+    const existing = await pathExists(path.resolve(input.homeDir, folderName));
+    if (existing && !existing.isDirectory()) continue;
+    if (existing && input.allowExistingBaseDirectory && folderName === base) return folderName;
+    if (existing) {
+      const owned = input.map.organizations.some((entry) =>
+        entry.instanceId === resolveRudderInstanceId()
+        && entry.orgId === input.orgId
+        && entry.folderName === folderName
+      );
+      if (!owned) continue;
+    }
+    return folderName;
+  }
+  throw new Error("Unable to allocate organization workspace folder name");
+}
+
 export async function removeOrganizationStorage(orgId: string): Promise<{
   organizationRootPath: string;
   legacyOrganizationRootPath: string;
+  workspaceRootPath: string;
   legacyProjectsRootPath: string;
 }> {
   const normalizedOrgId = validatePathSegment(orgId, "org id");
   const organizationRootPath = resolveOrganizationRoot(normalizedOrgId);
   const legacyOrganizationRootPath = resolveLegacyOrganizationRoot(normalizedOrgId);
+  const workspaceRootPath = resolveOrganizationWorkspaceRoot(normalizedOrgId);
   const legacyProjectsRootPath = path.resolve(resolveRudderInstanceRoot(), "projects", normalizedOrgId);
   const removeLegacyOrganizationRoot = legacyOrganizationRootPath === organizationRootPath
     ? []
     : [fs.rm(legacyOrganizationRootPath, { recursive: true, force: true })];
   await Promise.all([
     fs.rm(organizationRootPath, { recursive: true, force: true }),
+    fs.rm(workspaceRootPath, { recursive: true, force: true }),
     ...removeLegacyOrganizationRoot,
     // Best-effort cleanup for legacy pre-org-workspace managed project paths.
     fs.rm(legacyProjectsRootPath, { recursive: true, force: true }),
   ]);
-  return { organizationRootPath, legacyOrganizationRootPath, legacyProjectsRootPath };
+  return { organizationRootPath, legacyOrganizationRootPath, workspaceRootPath, legacyProjectsRootPath };
 }
 
 async function listDirectoryNames(rootPath: string): Promise<string[]> {
@@ -420,6 +801,43 @@ async function directoryExists(rootPath: string): Promise<boolean> {
   }
 }
 
+async function pathExists(targetPath: string) {
+  try {
+    return await fs.lstat(targetPath);
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function errorCode(error: unknown): string | null {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && code.trim().length > 0 ? code : null;
+}
+
+function isPermissionError(error: unknown): boolean {
+  const code = errorCode(error);
+  return code !== null && WORKSPACE_PERMISSION_ERROR_CODES.has(code);
+}
+
+function formatOrganizationWorkspacePermissionMessage(input: {
+  operation: string;
+  code: string | null;
+  legacyRootPath: string;
+  canonicalRootPath: string;
+}): string {
+  const codeSuffix = input.code ? ` (${input.code})` : "";
+  return [
+    `Rudder could not ${input.operation} the organization workspace to the Documents workspace location${codeSuffix}.`,
+    `Source: ${input.legacyRootPath}.`,
+    `Target: ${input.canonicalRootPath}.`,
+    "This usually means the target folder is not writable or the operating system blocked access.",
+    "Grant Rudder permission to access Documents, choose a writable folder with RUDDER_ORGANIZATION_WORKSPACE_HOME, or on Windows try running Rudder as administrator if the folder policy requires it.",
+  ].join(" ");
+}
+
 async function lstatIfExists(targetPath: string) {
   try {
     return await fs.lstat(targetPath);
@@ -431,6 +849,23 @@ async function lstatIfExists(targetPath: string) {
   }
 }
 
+async function movePath(sourcePath: string, targetPath: string): Promise<void> {
+  try {
+    await fs.rename(sourcePath, targetPath);
+    return;
+  } catch (error) {
+    if (errorCode(error) !== "EXDEV") throw error;
+  }
+
+  await fs.cp(sourcePath, targetPath, {
+    recursive: true,
+    errorOnExist: true,
+    force: false,
+    preserveTimestamps: true,
+  });
+  await fs.rm(sourcePath, { recursive: true, force: false });
+}
+
 async function mergeDirectoryContents(sourceRoot: string, targetRoot: string): Promise<void> {
   await fs.mkdir(targetRoot, { recursive: true });
   const entries = await fs.readdir(sourceRoot, { withFileTypes: true });
@@ -440,7 +875,7 @@ async function mergeDirectoryContents(sourceRoot: string, targetRoot: string): P
     const targetPath = path.join(targetRoot, entry.name);
     const targetStat = await lstatIfExists(targetPath);
     if (!targetStat) {
-      await fs.rename(sourcePath, targetPath);
+      await movePath(sourcePath, targetPath);
       continue;
     }
     if (entry.isDirectory() && targetStat.isDirectory()) {
@@ -476,6 +911,7 @@ export async function pruneOrphanedOrganizationStorage(
   liveOrgIds: readonly string[],
 ): Promise<{
   removedOrganizationDirNames: string[];
+  removedWorkspaceDirNames: string[];
   removedLegacyProjectDirNames: string[];
   removedLegacyProjectsRoot: boolean;
 }> {
@@ -505,6 +941,7 @@ export async function pruneOrphanedOrganizationStorage(
 
   return {
     removedOrganizationDirNames,
+    removedWorkspaceDirNames: [],
     removedLegacyProjectDirNames,
     removedLegacyProjectsRoot: legacyProjectsRootExists,
   };

@@ -41,6 +41,7 @@ export const queryKeys = {
     taskSessions: (id: string) => ["agents", "task-sessions", id] as const,
     skills: (id: string) => ["agents", "skills", id] as const,
     integrations: (id: string) => ["agents", "integrations", id] as const,
+    customIntegrations: (id: string) => ["agents", "custom-integrations", id] as const,
     skillsAnalytics: (id: string) => ["agents", "skills-analytics", id] as const,
     instructionsBundle: (id: string) => ["agents", "instructions-bundle", id] as const,
     instructionsFile: (id: string, relativePath: string) =>
@@ -52,6 +53,7 @@ export const queryKeys = {
   },
   issues: {
     list: (orgId: string) => ["issues", orgId] as const,
+    listPreview: (orgId: string, limit: number) => ["issues", orgId, "preview", limit] as const,
     children: (orgId: string, parentId: string) => ["issues", orgId, "children", parentId] as const,
     follows: (orgId: string) => ["issues", orgId, "follows"] as const,
     search: (orgId: string, q: string, projectId?: string, searchFields: readonly string[] = ["title"]) =>
@@ -77,6 +79,8 @@ export const queryKeys = {
   chats: {
     list: (orgId: string, status: "active" | "resolved" | "archived" | "all" = "active") =>
       ["chats", orgId, status] as const,
+    listPreview: (orgId: string, status: "active" | "resolved" | "archived" | "all", limit: number) =>
+      ["chats", orgId, status, "preview", limit] as const,
     search: (orgId: string, q: string, status: "active" | "resolved" | "archived" | "all" = "all") =>
       ["chats", orgId, status, "search", q] as const,
     detail: (orgId: string, chatId: string) => ["chats", orgId, "detail", chatId] as const,

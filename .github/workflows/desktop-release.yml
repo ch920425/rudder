@@ -63,6 +63,30 @@ jobs:
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
 
+      - name: Prepare PostgreSQL 18.4 runtime payload
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          if [ "${MATRIX_PLATFORM}" = "linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y curl ca-certificates
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl --fail --location --output /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+              https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            . /etc/os-release
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+              | sudo tee /etc/apt/sources.list.d/pgdg.list
+            sudo apt-get update
+            sudo apt-get install -y postgresql-18
+            echo "RUDDER_POSTGRES_BIN_DIR=/usr/lib/postgresql/18/bin" >> "$GITHUB_ENV"
+            /usr/lib/postgresql/18/bin/postgres --version
+            exit 0
+          fi
+
+          bin_dir="$(node desktop/scripts/prepare-postgres-runtime.mjs | tail -n 1)"
+          echo "RUDDER_POSTGRES_BIN_DIR=${bin_dir}" >> "$GITHUB_ENV"
+          RUDDER_POSTGRES_BIN_DIR="${bin_dir}" node -e "const {execFileSync}=require('node:child_process'); const path=require('node:path'); const exe=process.platform==='win32'?'postgres.exe':'postgres'; console.log(execFileSync(path.join(process.env.RUDDER_POSTGRES_BIN_DIR, exe), ['--version'], {encoding:'utf8'}).trim())"
+
       - name: Build desktop portable asset
         env:
           RUDDER_DESKTOP_TARGET_ARCH: ${{ matrix.arch }}

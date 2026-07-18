@@ -1,13 +1,14 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildAgentWorkspaceKey } from "../agent-workspace-key.js";
 import {
   ensureAgentWorkspaceLayout,
   ensureOrganizationWorkspaceLayout,
   ensureProjectLibraryLayout,
   migrateOrganizationStorageRoot,
+  migrateOrganizationWorkspaceRoot,
   pruneOrphanedOrganizationStorage,
   reconcileOrganizationStorageRoots,
   removeOrganizationStorage,
@@ -17,10 +18,15 @@ import {
   resolveAgentSkillsDir,
   resolveDefaultAgentWorkspaceDir,
   resolveLegacyOrganizationRoot,
+  resolveLegacyOrganizationWorkspaceRoot,
   resolveOrganizationAgentsDir,
   resolveOrganizationProjectsDir,
   resolveOrganizationRoot,
   resolveOrganizationSkillsDir,
+  resolveOrganizationWorkspaceHomeDir,
+  resolveOrganizationWorkspaceMapPath,
+  resolveOrganizationWorkspaceRoot,
+  resolvePreviousDocumentsOrganizationWorkspaceRoot,
   resolveProjectLibraryDir,
   resolveProjectLibraryRelativePath,
 } from "../home-paths.js";
@@ -40,6 +46,7 @@ const agent = { id: agentId, orgId, name: agentName, workspaceKey };
 describe("home paths", () => {
   const originalRudderHome = process.env.RUDDER_HOME;
   const originalRudderInstanceId = process.env.RUDDER_INSTANCE_ID;
+  const originalOrganizationWorkspaceHome = process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME;
   const cleanupDirs = new Set<string>();
 
   afterEach(async () => {
@@ -47,6 +54,8 @@ describe("home paths", () => {
     else process.env.RUDDER_HOME = originalRudderHome;
     if (originalRudderInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
     else process.env.RUDDER_INSTANCE_ID = originalRudderInstanceId;
+    if (originalOrganizationWorkspaceHome === undefined) delete process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME;
+    else process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = originalOrganizationWorkspaceHome;
 
     await Promise.all(Array.from(cleanupDirs).map(async (dir) => {
       await fs.rm(dir, { recursive: true, force: true });
@@ -94,6 +103,266 @@ describe("home paths", () => {
     await expect(fs.stat(resolveAgentMemoryDir(orgId, workspaceKey))).resolves.toBeDefined();
     await expect(fs.stat(resolveAgentLifeDir(orgId, workspaceKey))).resolves.toBeDefined();
     await expect(fs.stat(resolveAgentSkillsDir(orgId, workspaceKey))).resolves.toBeDefined();
+  });
+
+  it("keeps organization workspaces under the explicit RUDDER_HOME instance root", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-explicit-home-");
+    cleanupDirs.add(rudderHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    delete process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME;
+
+    expect(resolveOrganizationWorkspaceHomeDir()).toBe(path.join(
+      rudderHome,
+      "instances",
+      "test-instance",
+      "organizations",
+    ));
+    expect(resolveOrganizationWorkspaceRoot(orgId)).toBe(path.join(
+      rudderHome,
+      "instances",
+      "test-instance",
+      "organizations",
+      orgId,
+      "workspaces",
+    ));
+  });
+
+  it("migrates an existing organization workspace into the configured user workspace home", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-workspace-migration-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const legacyWorkspaceRoot = resolveLegacyOrganizationWorkspaceRoot(orgId);
+    const legacyWorkspaceFile = path.join(legacyWorkspaceRoot, "projects", "demo", "README.md");
+    await fs.mkdir(path.dirname(legacyWorkspaceFile), { recursive: true });
+    await fs.writeFile(legacyWorkspaceFile, "# Demo\n", "utf8");
+
+    const result = await migrateOrganizationWorkspaceRoot(orgId);
+
+    expect(result).toMatchObject({
+      canonicalRootPath: path.join(workspaceHome, orgId),
+      legacyRootPath: legacyWorkspaceRoot,
+      migrated: true,
+      mergedIntoExistingTarget: false,
+      skippedBecauseTargetExists: false,
+    });
+    await expect(fs.stat(legacyWorkspaceRoot)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.readFile(path.join(resolveOrganizationWorkspaceRoot(orgId), "projects", "demo", "README.md"), "utf8"))
+      .resolves.toBe("# Demo\n");
+  });
+
+  it("allocates friendly organization workspace folders under the configured user workspace home", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-friendly-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-friendly-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const first = await ensureOrganizationWorkspaceLayout({
+      id: "organization-1",
+      name: "Acme Inc.",
+      urlKey: "acme",
+    });
+    const second = await ensureOrganizationWorkspaceLayout({
+      id: "organization-2",
+      name: "Acme Inc.",
+      urlKey: "acme-2",
+    });
+
+    expect(first.root).toBe(path.join(workspaceHome, "acme-inc"));
+    expect(second.root).toBe(path.join(workspaceHome, "acme-inc-2"));
+    await expect(fs.readFile(resolveOrganizationWorkspaceMapPath(), "utf8")).resolves.toContain("\"folderName\": \"acme-inc\"");
+    expect(resolveOrganizationWorkspaceRoot("organization-1")).toBe(first.root);
+  });
+
+  it("keeps the friendly organization workspace map valid during concurrent layout creation", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-friendly-concurrent-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-friendly-concurrent-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        ensureOrganizationWorkspaceLayout({
+          id: `organization-${index + 1}`,
+          name: `Concurrent Org ${index + 1}`,
+          urlKey: `concurrent-org-${index + 1}`,
+        }),
+      ),
+    );
+
+    const rawMap = await fs.readFile(resolveOrganizationWorkspaceMapPath(), "utf8");
+    const parsed = JSON.parse(rawMap) as {
+      version?: number;
+      organizations?: Array<{ orgId?: string; folderName?: string }>;
+    };
+    expect(parsed.version).toBe(1);
+    expect(parsed.organizations).toHaveLength(12);
+    expect(parsed.organizations?.map((entry) => entry.orgId).sort()).toEqual(
+      Array.from({ length: 12 }, (_, index) => `organization-${index + 1}`).sort(),
+    );
+    expect(parsed.organizations?.map((entry) => entry.folderName).sort()).toEqual(
+      Array.from({ length: 12 }, (_, index) => `concurrent-org-${index + 1}`).sort(),
+    );
+  });
+
+  it("migrates the previous Documents instance workspace root into the friendly folder", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-documents-migration-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-documents-migration-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    await ensureOrganizationWorkspaceLayout({
+      id: orgId,
+      name: "Demo Org",
+      urlKey: "demo-org",
+    });
+    await fs.rm(resolveOrganizationWorkspaceRoot(orgId), { recursive: true, force: true });
+
+    const previousRoot = resolvePreviousDocumentsOrganizationWorkspaceRoot(orgId);
+    const previousFile = path.join(previousRoot, "projects", "demo", "README.md");
+    await fs.mkdir(path.dirname(previousFile), { recursive: true });
+    await fs.writeFile(previousFile, "# Previous\n", "utf8");
+
+    const result = await migrateOrganizationWorkspaceRoot(orgId);
+
+    expect(result).toMatchObject({
+      canonicalRootPath: path.join(workspaceHome, "demo-org"),
+      legacyRootPath: previousRoot,
+      migrated: true,
+    });
+    await expect(fs.stat(previousRoot)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.readFile(path.join(resolveOrganizationWorkspaceRoot(orgId), "projects", "demo", "README.md"), "utf8"))
+      .resolves.toBe("# Previous\n");
+  });
+
+  it("fails instead of recreating an empty folder when a mapped organization folder is missing", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-missing-friendly-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-missing-friendly-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const layout = await ensureOrganizationWorkspaceLayout({
+      id: orgId,
+      name: "Missing Folder Org",
+      urlKey: "missing-folder-org",
+    });
+    await fs.rm(layout.root, { recursive: true, force: true });
+
+    await expect(ensureOrganizationWorkspaceLayout({
+      id: orgId,
+      name: "Missing Folder Org",
+      urlKey: "missing-folder-org",
+    })).rejects.toThrow(/could not find the mapped organization Library folder/i);
+    await expect(fs.stat(layout.root)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("fails string layout calls instead of recreating an empty mapped organization folder", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-string-missing-friendly-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-string-missing-friendly-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const layout = await ensureOrganizationWorkspaceLayout({
+      id: orgId,
+      name: "String Missing Folder Org",
+      urlKey: "string-missing-folder-org",
+    });
+    await fs.rm(layout.root, { recursive: true, force: true });
+
+    await expect(ensureOrganizationWorkspaceLayout(orgId)).rejects.toThrow(
+      /could not find the mapped organization Library folder/i,
+    );
+    await expect(fs.stat(layout.root)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("fails startup reconciliation when an existing mapped organization folder is missing", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-reconcile-missing-friendly-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-reconcile-missing-friendly-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const org = {
+      id: orgId,
+      name: "Reconcile Missing Folder Org",
+      urlKey: "reconcile-missing-folder-org",
+    };
+    const layout = await ensureOrganizationWorkspaceLayout(org);
+    await fs.rm(layout.root, { recursive: true, force: true });
+
+    await expect(reconcileOrganizationStorageRoots([org])).rejects.toThrow(
+      /could not find the mapped organization Library folder/i,
+    );
+    await expect(fs.stat(layout.root)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("reclaims an existing friendly folder when the mapping file is missing", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-reclaim-friendly-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-reclaim-friendly-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const existingRoot = path.join(workspaceHome, "reclaim-org");
+    const existingFile = path.join(existingRoot, "projects", "demo", "README.md");
+    await fs.mkdir(path.dirname(existingFile), { recursive: true });
+    await fs.writeFile(existingFile, "# Reclaim\n", "utf8");
+
+    const layout = await ensureOrganizationWorkspaceLayout({
+      id: orgId,
+      name: "Reclaim Org",
+      urlKey: "reclaim-org",
+    });
+
+    expect(layout.root).toBe(existingRoot);
+    await expect(fs.readFile(existingFile, "utf8")).resolves.toBe("# Reclaim\n");
+    await expect(fs.readFile(resolveOrganizationWorkspaceMapPath(), "utf8")).resolves.toContain(
+      "\"folderName\": \"reclaim-org\"",
+    );
+  });
+
+  it("fails instead of resetting a corrupt organization workspace mapping file", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-corrupt-map-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-corrupt-map-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    await fs.mkdir(workspaceHome, { recursive: true });
+    await fs.writeFile(resolveOrganizationWorkspaceMapPath(), "{\"version\":2,\"organizations\":[]}\n", "utf8");
+
+    await expect(ensureOrganizationWorkspaceLayout({
+      id: orgId,
+      name: "Corrupt Map Org",
+      urlKey: "corrupt-map-org",
+    })).rejects.toThrow(/Invalid organization workspace mapping file/);
+    await expect(fs.stat(path.join(workspaceHome, "corrupt-map-org"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("uses short organization ids for UUID-backed workspace roots", async () => {
@@ -319,6 +588,54 @@ describe("home paths", () => {
     await expect(fs.stat(canonicalRoot)).resolves.toBeDefined();
     await expect(fs.stat(legacyRoot)).resolves.toBeDefined();
     await expect(fs.stat(orphanRoot)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("does not prune orphaned organization workspace roots from the configured user workspace home", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-prune-workspaces-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-prune-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const liveWorkspaceRoot = resolveOrganizationWorkspaceRoot(orgId);
+    const orphanWorkspaceRoot = path.join(workspaceHome, "orphan-org");
+    await fs.mkdir(liveWorkspaceRoot, { recursive: true });
+    await fs.mkdir(orphanWorkspaceRoot, { recursive: true });
+
+    const result = await pruneOrphanedOrganizationStorage([orgId]);
+
+    expect(result.removedWorkspaceDirNames).toEqual([]);
+    await expect(fs.stat(liveWorkspaceRoot)).resolves.toBeDefined();
+    await expect(fs.stat(orphanWorkspaceRoot)).resolves.toBeDefined();
+  });
+
+  it("explains permission failures when creating a fresh organization workspace", async () => {
+    const rudderHome = await makeTempDir("rudder-home-paths-create-permission-");
+    const workspaceHome = await makeTempDir("rudder-user-workspaces-create-permission-");
+    cleanupDirs.add(rudderHome);
+    cleanupDirs.add(workspaceHome);
+    process.env.RUDDER_HOME = rudderHome;
+    process.env.RUDDER_INSTANCE_ID = "test-instance";
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+
+    const originalMkdir = fs.mkdir;
+    const permissionError = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    fs.mkdir = vi.fn(async (targetPath, options) => {
+      if (path.resolve(String(targetPath)) === resolveOrganizationWorkspaceRoot(orgId)) {
+        throw permissionError;
+      }
+      return originalMkdir.call(fs, targetPath, options);
+    }) as typeof fs.mkdir;
+
+    try {
+      await expect(ensureOrganizationWorkspaceLayout(orgId)).rejects.toThrow(
+        /could not create the organization workspace.*EACCES.*Windows.*administrator/i,
+      );
+    } finally {
+      fs.mkdir = originalMkdir;
+    }
   });
 
   it("reconciles live organization storage by migrating before pruning orphans", async () => {

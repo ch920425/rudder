@@ -1,15 +1,6 @@
 ---
 name: stop-rudder-dev-maintainer
-description: >
-  Stop or clean up Rudder local `pnpm dev` processes safely. Use this only
-  when the user's current task is specifically about stopping, restarting,
-  killing, or cleaning the repo-local development runtime, including phrases
-  like "把 pnpm dev 停了", "重启 dev", "清掉 dev 残留", "把本地开发环境关掉".
-  If this skill is mentioned alongside an unrelated production data, database,
-  organization, or packaged Desktop task, treat it as an optional preflight at
-  most: run the bundled stop script once only if the user explicitly asked to
-  stop dev, then continue with the real task. Prefer this skill over ad-hoc
-  `pkill pnpm` so only Rudder repo dev processes are targeted.
+description: "Use when the user explicitly asks to stop, restart, kill, or clean Rudder repo-local pnpm dev processes or local dev runtime residue, including “把 pnpm dev 停了”, “重启 dev”, or “清掉 dev 残留”."
 ---
 
 # Stop Rudder Dev Maintainer

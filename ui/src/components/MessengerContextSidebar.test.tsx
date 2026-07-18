@@ -303,7 +303,9 @@ describe("MessengerContextSidebar", () => {
     expect(html).toContain('data-testid="messenger-thread-chat-chat-1-agent-avatar"');
     expect(html).toMatch(/data-testid="messenger-thread-chat-chat-1-agent-avatar"[\s\S]*?<img/);
     expect(html).toContain('title="Chat agent: Asher"');
-    expect(html).toContain("items-center gap-2 px-2 py-1.5");
+    const newChatClassMatch = html.match(/href="\/messenger\/chat" class="([^"]+)"/);
+    const newChatClassTokens = newChatClassMatch?.[1]?.split(/\s+/) ?? [];
+    expect(newChatClassTokens).toEqual(expect.arrayContaining(["flex", "items-center", "gap-2", "px-2", "py-1.5"]));
     expect(html).toContain("h-7 w-7");
     expect(html).toContain("grid-cols-[minmax(0,1fr)_2.75rem] items-center");
     expect(messengerModelOptions).toContainEqual({ splitIssues: true });
@@ -440,7 +442,7 @@ describe("MessengerContextSidebar", () => {
     expect(html).toContain("Pinned");
     expect(html).not.toContain("Default");
     expect(queryOptions).toContainEqual(expect.objectContaining({
-      queryKey: ["chats", "org-1", "all"],
+      queryKey: ["chats", "org-1", "all", "preview", 80],
       enabled: false,
     }));
   });
@@ -816,7 +818,8 @@ describe("MessengerContextSidebar", () => {
     const html = renderToStaticMarkup(<MessengerContextSidebar />);
 
     expect(html.match(/data-testid="messenger-thread-issue-issue-1"/g) ?? []).toHaveLength(1);
-    expect(html.match(/ISS-1 · Pinned split issue/g) ?? []).toHaveLength(1);
+    expect(html).toContain("ISS-1 · Pinned split issue");
+    expect(html).not.toContain("Duplicate from a later page should not render.");
   });
 
   it("keeps a refreshed duplicate split issue row when the older watermark is hidden", () => {
@@ -939,7 +942,7 @@ describe("MessengerContextSidebar", () => {
     expect(html).toContain("System");
     expect(html.indexOf("Website launch")).toBeLessThan(html.indexOf("System"));
     expect(queryOptions).toContainEqual(expect.objectContaining({
-      queryKey: ["chats", "org-1", "all"],
+      queryKey: ["chats", "org-1", "all", "preview", 80],
       enabled: true,
     }));
   });

@@ -1,10 +1,6 @@
 ---
 name: landing-proof-shots-maintainer
-description: |
-  Maintain the Rudder landing-shot workflow. Use when the user wants either
-  polished app screenshots captured for them or a seeded dev/demo organization
-  so they can capture screenshots themselves. Enforces full-page whole-app
-  screenshots instead of browser-window or cropped-partial captures.
+description: "Use when maintaining Rudder landing-page/demo screenshot workflows: seeding screenshot-ready demo orgs, capturing polished full-page app screenshots, producing screenshot manifests, or handing a seeded environment to the user for self-capture."
 ---
 
 # Landing Proof Shots Maintainer

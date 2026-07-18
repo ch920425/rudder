@@ -70,6 +70,29 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, c
   await fs.chmod(commandPath, 0o755);
 }
 
+async function writeMemoryGitCodexCommand(commandPath: string): Promise<void> {
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const memoriesGit = path.join(process.env.CODEX_HOME, "memories", ".git");
+  const orgMemoriesGit = path.join(path.dirname(path.dirname(process.env.CODEX_HOME)), "memories", ".git");
+  fs.mkdirSync(memoriesGit, { recursive: true });
+  fs.writeFileSync(path.join(memoriesGit, "HEAD"), "ref: refs/heads/main\\n", "utf8");
+  fs.mkdirSync(orgMemoriesGit, { recursive: true });
+  fs.writeFileSync(path.join(orgMemoriesGit, "HEAD"), "ref: refs/heads/main\\n", "utf8");
+  fs.mkdirSync(path.join(process.env.CODEX_HOME, "sessions", "2026"), { recursive: true });
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-session-1" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "hello" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }));
+});
+`;
+  await fs.writeFile(commandPath, script, "utf8");
+  await fs.chmod(commandPath, 0o755);
+}
+
 async function writeUsageCodexCommand(commandPath: string): Promise<void> {
   const script = `#!/usr/bin/env node
 process.stdin.resume();
@@ -134,6 +157,34 @@ process.stdin.on("end", () => {
     "  </body>",
     "</html>",
   ].join("\\n") + "\\n");
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-session-1" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "hello" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }));
+});
+`;
+  await fs.writeFile(commandPath, script, "utf8");
+  await fs.chmod(commandPath, 0o755);
+}
+
+async function writeMcpProcessCleanupNoiseCodexCommand(commandPath: string): Promise<void> {
+  const script = `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stderr.write("2026-07-01T06:12:02.158754Z  WARN codex_rmcp_client::stdio_server_launcher: Failed to kill MCP process group for server rudder-control-plane: No such process (os error 3)\\n");
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-session-1" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "hello" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }));
+});
+`;
+  await fs.writeFile(commandPath, script, "utf8");
+  await fs.chmod(commandPath, 0o755);
+}
+
+async function writeExternalMcpProcessCleanupNoiseCodexCommand(commandPath: string): Promise<void> {
+  const script = `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stderr.write("2026-07-01T06:12:02.158754Z  WARN codex_rmcp_client::stdio_server_launcher: Failed to kill MCP process group for server external-control-plane: No such process (os error 3)\\n");
   console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-session-1" }));
   console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "hello" } }));
   console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }));
@@ -429,6 +480,8 @@ describe("codex execute", { timeout: 20_000 }, () => {
       expect(capture.ident.stdout).toContain("Rudder Agent <rudder-agent@example.com>");
       expect(capture.rudderEnvKeys).toContain("RUDDER_PROJECT_LIBRARY_ROOT");
       expect(capture.rudderEnvKeys).toContain("RUDDER_PROJECT_LIBRARY_PATH");
+      const managedConfigContents = await fs.readFile(path.join(managedCodexHome, "config.toml"), "utf8");
+      expect(managedConfigContents).toContain('RUDDER_PROJECT_LIBRARY_PATH = "projects/product"');
       expect(capture.ident.stdout).not.toContain(".local");
       expect(capture.useConfigOnly.stdout).toBe("true\n");
       expect(capture.email.stdout).toBe("");
@@ -444,6 +497,177 @@ describe("codex execute", { timeout: 20_000 }, () => {
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousCodexHome;
       restoreGitEnv();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes provider-managed Codex memory git state after execution", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-execute-memory-git-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const operatorHome = path.join(root, "operator-home");
+    const sharedCodexHome = path.join(operatorHome, ".codex");
+    const paperclipHome = path.join(root, "rudder-home");
+    const managedCodexHome = managedCodexHomePath({ rudderHome: paperclipHome });
+    const managedOrgCodexHome = path.dirname(path.dirname(managedCodexHome));
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(sharedCodexHome, { recursive: true });
+    await fs.writeFile(path.join(sharedCodexHome, "auth.json"), '{"token":"shared"}\n', "utf8");
+    await fs.writeFile(path.join(sharedCodexHome, "config.toml"), 'model = "codex-mini-latest"\n', "utf8");
+    await writeMemoryGitCodexCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousPaperclipHome = process.env.RUDDER_HOME;
+    const previousPaperclipInstanceId = process.env.RUDDER_INSTANCE_ID;
+    const previousPaperclipInWorktree = process.env.RUDDER_IN_WORKTREE;
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.HOME = operatorHome;
+    process.env.RUDDER_HOME = paperclipHome;
+    delete process.env.RUDDER_INSTANCE_ID;
+    delete process.env.RUDDER_IN_WORKTREE;
+    delete process.env.CODEX_HOME;
+
+    try {
+      const logs: LogEntry[] = [];
+      const result = await execute({
+        runId: "run-memory-git",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Codex Coder",
+          agentRuntimeType: "codex_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async (stream, chunk) => {
+          logs.push({ stream, chunk });
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      expect(result.sessionId).toBe("codex-session-1");
+      await expect(fs.lstat(path.join(managedCodexHome, "memories"))).rejects.toThrow();
+      await expect(fs.lstat(path.join(managedOrgCodexHome, "memories"))).rejects.toThrow();
+      await expect(fs.lstat(path.join(managedCodexHome, "sessions", "2026"))).resolves.toBeTruthy();
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          stream: "stdout",
+          chunk: expect.stringContaining("Pruned provider-managed Codex memory state"),
+        }),
+      );
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousPaperclipHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousPaperclipHome;
+      if (previousPaperclipInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousPaperclipInstanceId;
+      if (previousPaperclipInWorktree === undefined) delete process.env.RUDDER_IN_WORKTREE;
+      else process.env.RUDDER_IN_WORKTREE = previousPaperclipInWorktree;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the Codex execution result when provider memory cleanup fails", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-execute-memory-cleanup-fail-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const operatorHome = path.join(root, "operator-home");
+    const sharedCodexHome = path.join(operatorHome, ".codex");
+    const paperclipHome = path.join(root, "rudder-home");
+    const managedCodexHome = managedCodexHomePath({ rudderHome: paperclipHome });
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(sharedCodexHome, { recursive: true });
+    await fs.writeFile(path.join(sharedCodexHome, "auth.json"), '{"token":"shared"}\n', "utf8");
+    await fs.writeFile(path.join(sharedCodexHome, "config.toml"), 'model = "codex-mini-latest"\n', "utf8");
+    await writeMemoryGitCodexCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousPaperclipHome = process.env.RUDDER_HOME;
+    const previousPaperclipInstanceId = process.env.RUDDER_INSTANCE_ID;
+    const previousPaperclipInWorktree = process.env.RUDDER_IN_WORKTREE;
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.HOME = operatorHome;
+    process.env.RUDDER_HOME = paperclipHome;
+    delete process.env.RUDDER_INSTANCE_ID;
+    delete process.env.RUDDER_IN_WORKTREE;
+    delete process.env.CODEX_HOME;
+
+    const originalRm = fs.rm;
+    try {
+      const logs: LogEntry[] = [];
+      let failOnce = true;
+      fs.rm = (async (target: fs.PathLike, options?: fs.RmOptions) => {
+        if (failOnce && String(target).startsWith(path.join(managedCodexHome, "memories"))) {
+          failOnce = false;
+          throw new Error("simulated cleanup failure");
+        }
+        return originalRm(target, options);
+      }) as typeof fs.rm;
+
+      const result = await execute({
+        runId: "run-memory-cleanup-fail",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Codex Coder",
+          agentRuntimeType: "codex_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async (stream, chunk) => {
+          logs.push({ stream, chunk });
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      expect(result.summary).toBe("hello");
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          stream: "stderr",
+          chunk: expect.stringContaining("simulated cleanup failure"),
+        }),
+      );
+    } finally {
+      fs.rm = originalRm;
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousPaperclipHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousPaperclipHome;
+      if (previousPaperclipInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousPaperclipInstanceId;
+      if (previousPaperclipInWorktree === undefined) delete process.env.RUDDER_IN_WORKTREE;
+      else process.env.RUDDER_IN_WORKTREE = previousPaperclipInWorktree;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
       await fs.rm(root, { recursive: true, force: true });
     }
   });
@@ -1113,9 +1337,8 @@ describe("codex execute", { timeout: 20_000 }, () => {
     await fs.mkdir(sharedCodexHome, { recursive: true });
     await fs.mkdir(managedCodexHome, { recursive: true });
     await fs.writeFile(path.join(sharedCodexHome, "auth.json"), '{"token":"shared"}\n', "utf8");
-    await fs.writeFile(path.join(sharedCodexHome, "config.toml"), 'model = "codex-mini-latest"\n', "utf8");
     await fs.writeFile(
-      path.join(managedCodexHome, "config.toml"),
+      path.join(sharedCodexHome, "config.toml"),
       [
         'model = "gpt-5.4"',
         "",
@@ -1309,6 +1532,16 @@ describe("codex execute", { timeout: 20_000 }, () => {
       expect(managedConfigContents).toContain("enabled = false");
       expect(managedConfigContents).toContain("[features]");
       expect(managedConfigContents).toContain("plugins = false");
+      expect(managedConfigContents).toContain("[mcp_servers.rudder-control-plane]");
+      expect(managedConfigContents).toContain("command =");
+      expect(managedConfigContents).toContain('"mcp-server"');
+      expect(managedConfigContents).toContain("[mcp_servers.rudder-control-plane.env]");
+      expect(managedConfigContents).toContain("RUDDER_MCP_RUDDER_BIN =");
+      expect(managedConfigContents).toContain('RUDDER_API_URL = "http://localhost:3100"');
+      expect(managedConfigContents).toContain('RUDDER_API_KEY = "run-jwt-token"');
+      expect(managedConfigContents).toContain('RUDDER_ORG_ID = "organization-1"');
+      expect(managedConfigContents).toContain('RUDDER_AGENT_ID = "agent-1"');
+      expect(managedConfigContents).toContain('RUDDER_RUN_ID = "run-strip-managed"');
       expect(managedConfigContents).not.toContain("notify =");
       expect(managedConfigContents).not.toContain("plugins = true");
       expect(managedConfigContents).not.toContain("[mcp_servers.linear]");
@@ -1323,6 +1556,183 @@ describe("codex execute", { timeout: 20_000 }, () => {
         expect.objectContaining({
           stream: "stdout",
           chunk: expect.stringContaining("Removed 1 inherited Codex notify hook"),
+        }),
+      );
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousPaperclipHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousPaperclipHome;
+      if (previousPaperclipInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousPaperclipInstanceId;
+      if (previousPaperclipInWorktree === undefined) delete process.env.RUDDER_IN_WORKTREE;
+      else process.env.RUDDER_IN_WORKTREE = previousPaperclipInWorktree;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("records Rudder MCP availability in Codex runtime metadata", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-mcp-meta-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const capturePath = path.join(root, "capture.json");
+    const sharedCodexHome = path.join(root, "shared-codex-home");
+    const paperclipHome = path.join(root, "rudder-home");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(sharedCodexHome, { recursive: true });
+    await fs.writeFile(path.join(sharedCodexHome, "auth.json"), '{"token":"shared"}\n', "utf8");
+    await fs.writeFile(path.join(sharedCodexHome, "config.toml"), 'model = "codex-mini-latest"\n', "utf8");
+    await writeFakeCodexCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousPaperclipHome = process.env.RUDDER_HOME;
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.HOME = root;
+    process.env.RUDDER_HOME = paperclipHome;
+    process.env.CODEX_HOME = sharedCodexHome;
+
+    try {
+      let mcpMetadata: unknown;
+      const result = await execute({
+        runId: "run-mcp-meta",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Codex Coder",
+          agentRuntimeType: "codex_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+        onMeta: async (meta) => {
+          mcpMetadata = meta.rudderMcp;
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(mcpMetadata).toMatchObject({
+        available: true,
+        serverName: "rudder-control-plane",
+        toolCount: 69,
+      });
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousPaperclipHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousPaperclipHome;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("writes configured managed MCP servers into the isolated Codex home", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-execute-managed-mcp-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const capturePath = path.join(root, "capture.json");
+    const sharedCodexHome = path.join(root, "shared-codex-home");
+    const paperclipHome = path.join(root, "rudder-home");
+    const managedCodexHome = managedCodexHomePath({ rudderHome: paperclipHome });
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(sharedCodexHome, { recursive: true });
+    await fs.writeFile(path.join(sharedCodexHome, "auth.json"), '{"token":"shared"}\n', "utf8");
+    await fs.writeFile(
+      path.join(sharedCodexHome, "config.toml"),
+      [
+        'model = "codex-mini-latest"',
+        "",
+        "[mcp_servers.linear]",
+        'url = "https://mcp.linear.app/mcp"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFakeCodexCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousPaperclipHome = process.env.RUDDER_HOME;
+    const previousPaperclipInstanceId = process.env.RUDDER_INSTANCE_ID;
+    const previousPaperclipInWorktree = process.env.RUDDER_IN_WORKTREE;
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.HOME = root;
+    process.env.RUDDER_HOME = paperclipHome;
+    delete process.env.RUDDER_INSTANCE_ID;
+    delete process.env.RUDDER_IN_WORKTREE;
+    process.env.CODEX_HOME = sharedCodexHome;
+
+    try {
+      const logs: LogEntry[] = [];
+      const result = await execute({
+        runId: "run-managed-mcp",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Codex Coder",
+          agentRuntimeType: "codex_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          managedMcpServers: {
+            context7: {
+              command: "/Users/example/.local/bin/context7-mcp-stdio",
+              startup_timeout_sec: 20,
+            },
+            exa: {
+              url: "https://mcp.exa.ai/mcp",
+            },
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async (stream, chunk) => {
+          logs.push({ stream, chunk });
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+
+      const managedConfigContents = await fs.readFile(path.join(managedCodexHome, "config.toml"), "utf8");
+      expect(managedConfigContents).not.toContain("[mcp_servers.linear]");
+      expect(managedConfigContents).toContain("[mcp_servers.context7]");
+      expect(managedConfigContents).toContain('command = "/Users/example/.local/bin/context7-mcp-stdio"');
+      expect(managedConfigContents).toContain("startup_timeout_sec = 20");
+      expect(managedConfigContents).toContain("[mcp_servers.exa]");
+      expect(managedConfigContents).toContain('url = "https://mcp.exa.ai/mcp"');
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          stream: "stdout",
+          chunk: expect.stringContaining("Enabled 2 managed Codex MCP servers"),
         }),
       );
     } finally {
@@ -1552,6 +1962,10 @@ describe("codex execute", { timeout: 20_000 }, () => {
       expect(capture.prompt).toContain("# Agent Soul");
       expect(capture.prompt).toContain("# Agent Tools");
       expect(capture.prompt).toContain("# Tacit Memory");
+      expect(capture.prompt).toContain("# Enabled Rudder Skills");
+      expect(capture.prompt).toContain("Only skills listed in this section are enabled by Rudder for this run.");
+      expect(capture.prompt).toContain("- rudder");
+      expect(capture.prompt).not.toContain("- rudder: rudder/rudder");
       expect(capture.prompt).toContain("## Your Current Automations");
       expect(capture.prompt.match(/## Your Current Automations/g)).toHaveLength(1);
       expect(capture.prompt).toContain("# Rudder Heartbeat Instruction");
@@ -1569,6 +1983,7 @@ describe("codex execute", { timeout: 20_000 }, () => {
       expect(agentInstructionStack).toContain("# Agent Soul");
       expect(agentInstructionStack).toContain("# Agent Tools");
       expect(agentInstructionStack).toContain("# Tacit Memory");
+      expect(agentInstructionStack).toContain("# Enabled Rudder Skills");
       expect(agentInstructionStack).not.toContain("## Agent Instruction:");
       expect(agentInstructionStack).toContain("## Your Current Automations");
       expect(agentInstructionStack).not.toContain("[startup context omitted from persisted prompt]");
@@ -1582,6 +1997,7 @@ describe("codex execute", { timeout: 20_000 }, () => {
       expect(promptMetrics.runtimeHeartbeatChars).toBeGreaterThan(0);
       expect(promptMetrics.heartbeatFileChars).toBe(0);
       expect(promptMetrics.heartbeatChars).toBe(promptMetrics.runtimeHeartbeatChars);
+      expect(promptMetrics.skillBoundaryPromptChars).toBeGreaterThan(0);
       expect(promptMetrics.instructionEntryChars).toBeGreaterThan(0);
       expect(loadedSkills).toEqual([
         expect.objectContaining({
@@ -1664,6 +2080,73 @@ describe("codex execute", { timeout: 20_000 }, () => {
       }
     },
   );
+
+  it("does not inject runtime heartbeat instructions for issue assignment scene runs", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-issue-assignment-scene-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const capturePath = path.join(root, "capture.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeCodexCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    process.env.HOME = root;
+
+    let commandNotes: string[] = [];
+    let promptMetrics: Record<string, number> = {};
+    try {
+      const result = await execute({
+        runId: "run-issue-assignment",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Codex Coder",
+          agentRuntimeType: "codex_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          promptTemplate: "Work on the assigned issue.",
+        },
+        context: {
+          rudderScene: "issue",
+          wakeSource: "assignment",
+          wakeReason: "issue_assigned",
+          issueId: "issue-1",
+        },
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+        onMeta: async (meta) => {
+          commandNotes = Array.isArray(meta.commandNotes) ? meta.commandNotes : [];
+          promptMetrics = meta.promptMetrics ?? {};
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+      expect(capture.prompt).toContain("# Rudder Agent Operating Contract");
+      expect(capture.prompt).toContain("Work on the assigned issue.");
+      expect(capture.prompt).not.toContain("# Rudder Heartbeat Instruction");
+      expect(commandNotes).not.toContain("Loaded Rudder heartbeat instructions from runtime code");
+      expect(promptMetrics.runtimeHeartbeatChars).toBe(0);
+      expect(promptMetrics.heartbeatChars).toBe(0);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("adds --skip-git-repo-check for chat-scene Codex runs", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-execute-chat-scene-"));
@@ -2279,6 +2762,104 @@ describe("codex execute", { timeout: 20_000 }, () => {
         stderr: "",
       });
       expect(logs.some((entry) => entry.stream === "stderr")).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("filters benign Codex MCP process cleanup warnings from stderr", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-execute-mcp-cleanup-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeMcpProcessCleanupNoiseCodexCommand(commandPath);
+
+    try {
+      const logs: LogEntry[] = [];
+      const result = await execute({
+        runId: "run-mcp-cleanup-noise",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Codex Coder",
+          agentRuntimeType: "codex_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            RUDDER_OPERATOR_HOME: path.join(root, "operator-home"),
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async (stream, chunk) => {
+          logs.push({ stream, chunk });
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      expect(result.resultJson).toMatchObject({
+        stderr: "",
+      });
+      expect(logs.some((entry) => entry.stream === "stderr")).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps MCP process cleanup warnings for non-Rudder servers", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-codex-execute-external-mcp-cleanup-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeExternalMcpProcessCleanupNoiseCodexCommand(commandPath);
+
+    try {
+      const logs: LogEntry[] = [];
+      const result = await execute({
+        runId: "run-external-mcp-cleanup-noise",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Codex Coder",
+          agentRuntimeType: "codex_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            RUDDER_OPERATOR_HOME: path.join(root, "operator-home"),
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async (stream, chunk) => {
+          logs.push({ stream, chunk });
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      expect(result.resultJson?.stderr).toContain("external-control-plane");
+      expect(logs.some((entry) => entry.stream === "stderr" && entry.chunk.includes("external-control-plane"))).toBe(true);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

@@ -1259,6 +1259,7 @@ export function ChatUserPlainTextBody({
             data-mention-comment={mention.kind === "issue" && mention.commentId ? "true" : undefined}
             data-mention-status={mention.kind === "issue" && mention.status ? mention.status : undefined}
             style={mentionChipInlineStyle(mention)}
+            onClick={(event) => handlePlainTextLinkClick(event, targetHref, mentionLabel)}
           >
             {mentionLabel}
           </Link>
@@ -1277,6 +1278,17 @@ export function ChatUserPlainTextBody({
 export function readStructuredPayloadString(payload: Record<string, unknown> | null, key: string): string | null {
   const value = payload?.[key];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function legacyChatForkSourceTitleFromBody(body: string, sourceConversationId: string) {
+  const linkPattern = /\[([^\]]+)\]\(chat:\/\/([^)]+)\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = linkPattern.exec(body)) !== null) {
+    const title = match[1]?.trim();
+    const linkedConversationId = match[2]?.split(/[?#]/)[0]?.trim();
+    if (title && linkedConversationId === sourceConversationId) return title;
+  }
+  return null;
 }
 
 export function issueCreatedSystemMessageParts(message: ChatMessage) {
@@ -1336,6 +1348,25 @@ function automationSourceSystemMessageParts(message: ChatMessage) {
   };
 }
 
+function chatForkSystemMessageParts(message: ChatMessage) {
+  const payload = message.structuredPayload;
+  if (!payload || (payload.eventType !== "chat_fork" && payload.type !== "chat_fork")) return null;
+
+  const sourceConversationId = readStructuredPayloadString(payload, "sourceConversationId");
+  const sourceMessageId = readStructuredPayloadString(payload, "sourceMessageId");
+  if (!sourceConversationId) return null;
+  const sourceConversationTitle =
+    readStructuredPayloadString(payload, "sourceConversationTitle")
+    ?? legacyChatForkSourceTitleFromBody(message.body, sourceConversationId)
+    ?? "source chat";
+
+  return {
+    sourceConversationId,
+    sourceConversationTitle,
+    sourceMessageId,
+  };
+}
+
 function isAutomationSystemMessage(message: ChatMessage) {
   const eventType = message.structuredPayload?.eventType;
   return eventType === "automation_source" || eventType === "automation_created";
@@ -1352,6 +1383,45 @@ export function ChatSystemMessageBody({
 }) {
   const issueCreatedParts = issueCreatedSystemMessageParts(message);
   const automationSourceParts = automationSourceSystemMessageParts(message);
+  const chatForkParts = chatForkSystemMessageParts(message);
+
+  if (chatForkParts) {
+    const sourceChatHref = `chat://${chatForkParts.sourceConversationId}`;
+    const sourceMessageHref = chatForkParts.sourceMessageId
+      ? `${sourceChatHref}?messageId=${encodeURIComponent(chatForkParts.sourceMessageId)}`
+      : null;
+    const handleSourceMessageClick = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+      if (!sourceMessageHref) return;
+      onMarkdownLinkClick?.({ event, href: sourceMessageHref, label: "message" });
+    };
+
+    return (
+      <span className="min-w-0 flex-1 leading-5">
+        Forked from{" "}
+        <Link
+          to={`/messenger/chat/${chatForkParts.sourceConversationId}`}
+          className="chat-system-issue-link"
+          aria-label={`Open source chat ${chatForkParts.sourceConversationTitle}`}
+        >
+          {chatForkParts.sourceConversationTitle}
+        </Link>
+        {sourceMessageHref ? (
+          <>
+            {" "}at{" "}
+            <a
+              href={sourceMessageHref}
+              className="chat-system-issue-link chat-system-message-link"
+              aria-label="Open source message"
+              onClick={handleSourceMessageClick}
+            >
+              message
+            </a>
+          </>
+        ) : null}
+        .
+      </span>
+    );
+  }
 
   if (automationSourceParts) {
     if (message.structuredPayload?.eventType === "automation_created") {
@@ -1472,6 +1542,7 @@ export function AskUserAnswerBubble({
   return (
     <div
       data-testid="chat-ask-user-answer"
+      data-message-highlight-target="true"
       data-motion={animate ? "submitted" : undefined}
       className={cn(
         "chat-message-user w-fit max-w-[min(100%,72ch)] rounded-[var(--radius-xl)] px-4 py-3 shadow-[var(--shadow-sm)]",
@@ -2005,9 +2076,9 @@ export function ChatMessageItem({
   actionPending: boolean;
   onCopyMessageText: (text: string) => void | Promise<void>;
   onForkMessage?: (message: ChatMessage) => void;
-  onEditUserMessage: (message: ChatMessage) => void;
-  onContinueInterruptedMessage: (message: ChatMessage) => void;
-  onRetryFailedMessage: (message: ChatMessage) => void;
+  onEditUserMessage?: (message: ChatMessage) => void;
+  onContinueInterruptedMessage?: (message: ChatMessage) => void;
+  onRetryFailedMessage?: (message: ChatMessage) => void;
   onOpenImage: (preview: AttachmentPreviewState) => void;
   onOpenFile: (targetPath: string) => void;
   onMarkdownLinkClick?: MarkdownLinkClickHandler;
@@ -2096,8 +2167,8 @@ export function ChatMessageItem({
 
   const isUser = message.role === "user";
   const statusLabel = !isUser ? assistantStateLabel(message.status) : null;
-  const canContinueInterrupted = canContinueInterruptedChatMessage(message);
-  const canRetryFailed = canRetryFailedChatMessage(message);
+  const canContinueInterrupted = Boolean(onContinueInterruptedMessage) && canContinueInterruptedChatMessage(message);
+  const canRetryFailed = Boolean(onRetryFailedMessage) && canRetryFailedChatMessage(message);
   const recoverableFailure = message.status === "failed" ? recoverableFailureFromMessage(message) : null;
   const isEmptyStreamingAssistant = !isUser && message.status === "streaming" && message.body.trim().length === 0;
   const isInlineEditing = isUser && Boolean(inlineEdit);
@@ -2105,7 +2176,7 @@ export function ChatMessageItem({
   if (!isUser) {
     return (
       <div data-testid="chat-assistant-message" data-message-id={message.id} className="flex justify-start transition-all duration-200">
-        <div className="group w-full max-w-3xl px-1 py-1">
+        <div data-message-highlight-target="true" className="group w-full max-w-3xl px-1 py-1">
           <ChatAssistantAttributionRow
             replyingAgentId={message.replyingAgentId ?? null}
             conversation={conversation}
@@ -2120,7 +2191,7 @@ export function ChatMessageItem({
                 <button
                   type="button"
                   className="inline-flex h-7 items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 text-xs font-medium text-amber-700 transition-[background-color,border-color,color,box-shadow] hover:border-amber-500/70 hover:bg-amber-500/25 hover:text-amber-950 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/35 dark:text-amber-300 dark:hover:text-amber-100"
-                  onClick={() => onContinueInterruptedMessage(message)}
+                  onClick={() => onContinueInterruptedMessage?.(message)}
                 >
                   Continue
                 </button>
@@ -2148,7 +2219,7 @@ export function ChatMessageItem({
                 <button
                   type="button"
                   className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-destructive/30 bg-background/70 px-2 text-xs font-medium text-destructive transition-colors hover:bg-background"
-                  onClick={() => onRetryFailedMessage(message)}
+                  onClick={() => onRetryFailedMessage?.(message)}
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden />
                   Retry
@@ -2187,7 +2258,7 @@ export function ChatMessageItem({
                 className="text-[11px] tracking-normal"
               />
               <CopyMessageButton onClick={() => void onCopyMessageText(message.body)} />
-              {onForkMessage ? (
+              {onForkMessage && message.status !== "streaming" ? (
                 <button
                   type="button"
                   className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-[color:var(--surface-active)] hover:text-foreground"
@@ -2212,6 +2283,7 @@ export function ChatMessageItem({
           <div
             ref={inlineEdit.surfaceRef}
             data-testid="chat-inline-message-editor"
+            data-message-highlight-target="true"
             className="chat-message-user w-full max-w-[min(100%,88ch)] rounded-[var(--radius-xl)] px-4 py-3 shadow-[var(--shadow-sm)]"
           >
             <MarkdownEditor
@@ -2266,6 +2338,7 @@ export function ChatMessageItem({
         ) : (
           <div
             data-testid="chat-user-message-bubble"
+            data-message-highlight-target="true"
             className="chat-message-user w-fit max-w-[min(100%,72ch)] rounded-[var(--radius-xl)] px-4 py-3 shadow-[var(--shadow-sm)]"
           >
             <ChatUserPlainTextBody
@@ -2296,25 +2369,16 @@ export function ChatMessageItem({
           )}
         >
           <CopyMessageButton onClick={() => void onCopyMessageText(message.body)} />
-          {onForkMessage ? (
+          {onEditUserMessage ? (
             <button
               type="button"
               className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-[color:var(--surface-active)] hover:text-foreground"
-              aria-label="Fork from here"
-              title="Fork from here"
-              onClick={() => onForkMessage(message)}
+              aria-label="Edit message"
+              onClick={() => onEditUserMessage(message)}
             >
-              <GitFork className="h-4 w-4" />
+              <Pencil className="h-4 w-4" />
             </button>
           ) : null}
-          <button
-            type="button"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-[color:var(--surface-active)] hover:text-foreground"
-            aria-label="Edit message"
-            onClick={() => onEditUserMessage(message)}
-          >
-            <Pencil className="h-4 w-4" />
-          </button>
           {turnBranchControls ? (
             <span className="inline-flex items-center gap-0.5 rounded-md px-0.5 text-[11px] tabular-nums text-muted-foreground">
             <button

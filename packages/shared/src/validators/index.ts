@@ -59,8 +59,8 @@ export {
   type OrganizationSkillFileUpdate, type OrganizationSkillImport, type OrganizationSkillLocalScan, type OrganizationSkillProjectScan
 } from "./organization-skill.js";
 export {
-  createOrganizationSchema, createOrganizationWorkspaceDirectorySchema,
-  createOrganizationWorkspaceFileSchema, moveOrganizationWorkspaceEntrySchema, renameOrganizationWorkspaceEntrySchema, updateOrganizationBrandingSchema, updateOrganizationSchema, updateOrganizationWorkspaceFileSchema, type CreateOrganization, type CreateOrganizationWorkspaceDirectory,
+  copyOrganizationWorkspaceEntrySchema, createOrganizationSchema, createOrganizationWorkspaceDirectorySchema,
+  createOrganizationWorkspaceFileSchema, moveOrganizationWorkspaceEntrySchema, renameOrganizationWorkspaceEntrySchema, updateOrganizationBrandingSchema, updateOrganizationSchema, updateOrganizationWorkspaceFileSchema, type CopyOrganizationWorkspaceEntry, type CreateOrganization, type CreateOrganizationWorkspaceDirectory,
   type CreateOrganizationWorkspaceFile, type MoveOrganizationWorkspaceEntry, type RenameOrganizationWorkspaceEntry, type UpdateOrganization,
   type UpdateOrganizationBranding, type UpdateOrganizationWorkspaceFile
 } from "./organization.js";
@@ -108,6 +108,22 @@ export {
   createIssueWorkProductSchema, issueWorkProductReviewStateSchema, issueWorkProductStatusSchema, issueWorkProductTypeSchema, updateIssueWorkProductSchema, type CreateIssueWorkProduct,
   type UpdateIssueWorkProduct
 } from "./work-product.js";
+
+export {
+  createCustomIntegrationSchema,
+  createCustomIntegrationToolCallSchema,
+  customIntegrationBindingStatusSchema,
+  customIntegrationKindSchema,
+  customIntegrationScopeSchema,
+  customIntegrationStatusSchema,
+  customIntegrationToolCallStatusSchema,
+  customIntegrationToolInputSchema,
+  customIntegrationToolStatusSchema,
+  updateCustomIntegrationBindingSchema,
+  type CreateCustomIntegration,
+  type CreateCustomIntegrationToolCall,
+  type UpdateCustomIntegrationBinding
+} from "./custom-integration.js";
 
 export {
   executionWorkspaceStatusSchema, runWorkspaceStatusSchema, updateExecutionWorkspaceSchema, updateRunWorkspaceSchema, type UpdateExecutionWorkspace, type UpdateRunWorkspace

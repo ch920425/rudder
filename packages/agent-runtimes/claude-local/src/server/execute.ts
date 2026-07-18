@@ -1,5 +1,14 @@
-import { resolveOrganizationStorageKey, type AgentRuntimeExecutionContext, type AgentRuntimeExecutionResult } from "@rudderhq/agent-runtime-utils";
+import {
+  RUDDER_MCP_SERVER_NAME,
+  pickRudderMcpManagedEnv,
+  resolveOrganizationStorageKey,
+  rudderMcpRuntimeMetadata,
+  type AgentRuntimeExecutionContext,
+  type AgentRuntimeExecutionResult,
+  type RudderMcpManagedEnv,
+} from "@rudderhq/agent-runtime-utils";
 import { applyGitCredentialHelperPolicyEnv, applyGitIdentityPreparationEnv, ensureGitIdentityFileConfig } from "@rudderhq/agent-runtime-utils/git-identity";
+import { resolveRudderMcpCliCommand } from "@rudderhq/agent-runtime-utils/rudder-mcp-server";
 import type { RunProcessResult } from "@rudderhq/agent-runtime-utils/server-utils";
 import {
   asBoolean,
@@ -8,7 +17,6 @@ import {
   buildRudderEnv,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
-  ensureLocalCliCredentialShimsInPath,
   ensurePathInEnv,
   ensureRudderCliInPath,
   joinPromptSections,
@@ -16,6 +24,7 @@ import {
   parseJson,
   parseObject,
   prepareAgentInstructionRuntimeContext,
+  pruneLegacyLocalCliCredentialHomeEntries,
   readRudderRuntimeSkillEntries,
   redactEnvForLogs,
   renderTemplate,
@@ -23,7 +32,6 @@ import {
   runChildProcess,
   selectPromptTemplate,
   shouldIncludeRuntimeHeartbeatInstructions,
-  syncLocalCliCredentialHomeEntries,
 } from "@rudderhq/agent-runtime-utils/server-utils";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -96,6 +104,24 @@ function runtimeImagePaths(media: AgentRuntimeExecutionContext["media"]): string
     .filter((value) => value.trim().length > 0);
 }
 
+function renderClaudeRudderSkillBoundaryPrompt(
+  loadedSkills: Array<{ key: string; runtimeName?: string | null; name?: string | null }>,
+): string {
+  const skillLines = loadedSkills.length > 0
+    ? loadedSkills.map((entry) => `- ${entry.runtimeName ?? entry.key}`)
+    : ["- None. No optional Rudder skills are enabled for this run."];
+
+  return [
+    "# Enabled Rudder Skills",
+    "",
+    "Rudder is the source of truth for runtime skill enablement.",
+    "Only skills listed in this section are enabled by Rudder for this run. Claude Code built-in/provider-native skills or slash commands may appear in Claude's own runtime metadata, but they are not Rudder-enabled skills and must not be described as this agent's Rudder skills unless listed here.",
+    "When the user asks what skills are enabled, loaded, available, or what skills you have in Rudder, answer with only the runtime skill names listed in this section. Use a plain newline-separated list. Do not use prose, bullets, Markdown, code spans, explanations, prefixes, or suffixes. If exactly one skill is listed, answer exactly that runtime skill name and nothing else. Do not list, summarize, or explain provider-native Claude Code skills or slash commands in that answer.",
+    "",
+    ...skillLines,
+  ].join("\n");
+}
+
 async function pathExists(candidate: string): Promise<boolean> {
   return fs.access(candidate).then(() => true).catch(() => false);
 }
@@ -132,6 +158,26 @@ async function readJsonObject(filePath: string): Promise<Record<string, unknown>
   }
 }
 
+async function writePrivateJsonFile(filePath: string, value: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await fs.chmod(filePath, 0o600);
+}
+
+async function resolveRudderMcpServerConfig(managedEnv: RudderMcpManagedEnv = {}): Promise<Record<string, unknown>> {
+  const rudderMcp = await resolveRudderMcpCliCommand(__moduleDir);
+  const env = {
+    ...(rudderMcp.env ?? {}),
+    ...managedEnv,
+  };
+  return {
+    type: "stdio",
+    command: rudderMcp.command,
+    args: rudderMcp.args,
+    ...(Object.keys(env).length > 0 ? { env } : {}),
+  };
+}
+
 async function writeSanitizedClaudeSettings(sourceHome: string, targetHome: string): Promise<string> {
   const sourceSettings = await readJsonObject(path.join(sourceHome, ".claude", "settings.json"));
   const targetSettingsPath = path.join(targetHome, ".claude", "settings.json");
@@ -143,10 +189,26 @@ async function writeSanitizedClaudeSettings(sourceHome: string, targetHome: stri
     if (typeof value === "string" && value.trim().length > 0) authEnv[key] = value;
   }
 
-  const sanitized = Object.keys(authEnv).length > 0 ? { env: authEnv } : {};
-  await fs.mkdir(path.dirname(targetSettingsPath), { recursive: true });
-  await fs.writeFile(targetSettingsPath, `${JSON.stringify(sanitized, null, 2)}\n`, "utf8");
+  const rudderMcp = await resolveRudderMcpServerConfig();
+  const sanitized = {
+    ...(Object.keys(authEnv).length > 0 ? { env: authEnv } : {}),
+    mcpServers: {
+      [RUDDER_MCP_SERVER_NAME]: rudderMcp,
+    },
+  };
+  await writePrivateJsonFile(targetSettingsPath, sanitized);
   return targetSettingsPath;
+}
+
+async function writeManagedClaudeMcpConfig(targetHome: string, managedEnv: RudderMcpManagedEnv = {}): Promise<string> {
+  const configPath = path.join(targetHome, ".claude", "rudder-mcp.json");
+  const rudderMcp = await resolveRudderMcpServerConfig(managedEnv);
+  await writePrivateJsonFile(configPath, {
+    mcpServers: {
+      [RUDDER_MCP_SERVER_NAME]: rudderMcp,
+    },
+  });
+  return configPath;
 }
 
 async function resolveClaudeExtraArgs(
@@ -175,10 +237,11 @@ function resolveManagedClaudeHomeDir(env: NodeJS.ProcessEnv, orgId: string): str
 
 async function prepareManagedClaudeHome(
   env: NodeJS.ProcessEnv,
+  operatorHome: string,
   onLog: AgentRuntimeExecutionContext["onLog"],
   orgId: string,
-): Promise<{ home: string; configDir: string; settingsPath: string }> {
-  const sourceHome = resolveSharedClaudeHomeDir(env);
+): Promise<{ home: string; configDir: string; settingsPath: string; mcpConfigPath: string }> {
+  const sourceHome = path.resolve(operatorHome);
   const targetHome = resolveManagedClaudeHomeDir(env, orgId);
   const configDir = path.join(targetHome, ".claude");
   if (targetHome === sourceHome) {
@@ -186,15 +249,18 @@ async function prepareManagedClaudeHome(
       home: targetHome,
       configDir,
       settingsPath: path.join(configDir, "settings.json"),
+      mcpConfigPath: path.join(configDir, "rudder-mcp.json"),
     };
   }
 
   await fs.mkdir(targetHome, { recursive: true });
+  await pruneLegacyLocalCliCredentialHomeEntries({ targetHome, onLog });
   await fs.rm(path.join(configDir, "skills"), { recursive: true, force: true });
   await fs.rm(path.join(configDir, "plugins"), { recursive: true, force: true });
   await fs.rm(path.join(targetHome, ".claude.json"), { force: true });
   await fs.mkdir(path.join(configDir, "skills"), { recursive: true });
   const settingsPath = await writeSanitizedClaudeSettings(sourceHome, targetHome);
+  const mcpConfigPath = await writeManagedClaudeMcpConfig(targetHome);
 
   for (const relativeEntry of SHARED_CLAUDE_HOME_ENTRIES) {
     const source = path.join(sourceHome, relativeEntry);
@@ -204,9 +270,9 @@ async function prepareManagedClaudeHome(
 
   await onLog(
     "stdout",
-    `[rudder] Using Rudder-managed Claude home "${targetHome}" (seeded from "${sourceHome}").\n`,
+    `[rudder] Using adapter-managed Claude runtime state "${targetHome}" with operator HOME "${sourceHome}".\n`,
   );
-  return { home: targetHome, configDir, settingsPath };
+  return { home: targetHome, configDir, settingsPath, mcpConfigPath };
 }
 
 interface ClaudeExecutionInput {
@@ -230,6 +296,7 @@ interface ClaudeRuntimeConfig {
   extraArgs: string[];
   permissionMode: string;
   settingsPath: string;
+  mcpConfigPath: string;
   runtimeTmpDir: string;
 }
 
@@ -419,6 +486,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   const operatorHome = resolveLocalOperatorHome(sourceEnv);
   const managedClaudeHome = await prepareManagedClaudeHome(
     { ...sourceEnv, ...env },
+    operatorHome,
     input.onLog ?? (async () => {}),
     agent.orgId,
   );
@@ -426,11 +494,6 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   const runtimeTmpDir = path.join(managedHome, "runtime-tmp", runId);
   await fs.rm(runtimeTmpDir, { recursive: true, force: true });
   await fs.mkdir(runtimeTmpDir, { recursive: true });
-  await syncLocalCliCredentialHomeEntries({
-    sourceHome: operatorHome,
-    targetHome: managedHome,
-    onLog: input.onLog,
-  });
   const preparedGitIdentity = await ensureGitIdentityFileConfig({
     cwd,
     home: managedHome,
@@ -441,8 +504,9 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   if (!hasExplicitApiKey && authToken) {
     env.RUDDER_API_KEY = authToken;
   }
+  await writeManagedClaudeMcpConfig(managedHome, pickRudderMcpManagedEnv(env));
   env.HOME = operatorHome;
-  env.USERPROFILE = process.env.USERPROFILE ?? operatorHome;
+  env.USERPROFILE = operatorHome;
   env.CLAUDE_CONFIG_DIR = managedClaudeHome.configDir;
   env.RUDDER_CLAUDE_HOME = managedHome;
   env.RUDDER_OPERATOR_HOME = operatorHome;
@@ -450,13 +514,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   applyGitIdentityPreparationEnv(env, preparedGitIdentity);
   applyGitCredentialHelperPolicyEnv(env);
 
-  const runtimeEnv = await ensureLocalCliCredentialShimsInPath({
-    operatorHome,
-    targetHome: managedHome,
-    cwd,
-    env: ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, { ...process.env, ...env })),
-    onLog: input.onLog,
-  });
+  const runtimeEnv = ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, { ...process.env, ...env }));
   if (typeof runtimeEnv.PATH === "string") env.PATH = runtimeEnv.PATH;
   if (typeof runtimeEnv.Path === "string") env.Path = runtimeEnv.Path;
   await ensureCommandResolvable(command, cwd, runtimeEnv);
@@ -478,6 +536,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     extraArgs,
     permissionMode,
     settingsPath: managedClaudeHome.settingsPath,
+    mcpConfigPath: managedClaudeHome.mcpConfigPath,
     runtimeTmpDir,
   };
 }
@@ -552,6 +611,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     extraArgs,
     permissionMode,
     settingsPath,
+    mcpConfigPath,
     runtimeTmpDir,
   } = runtimeConfig;
   const effectiveEnv = Object.fromEntries(
@@ -571,6 +631,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
       name: entry.name ?? null,
       description: entry.description ?? null,
     }));
+  const skillBoundaryPrompt = renderClaudeRudderSkillBoundaryPrompt(loadedSkills);
   const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
   const instructionRuntimeContext = prepareAgentInstructionRuntimeContext(context as Record<string, unknown>);
   const loadedInstructions = await loadAgentInstructionsPrefix({
@@ -591,28 +652,38 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   // includes both the file content and the path directive, so we only need
   // --append-system-prompt-file (Claude CLI forbids using both flags together).
   let effectiveInstructionsFilePath: string | undefined;
-  if (loadedInstructions.prefix) {
+  const claudeSystemPrompt = joinPromptSections([
+    loadedInstructions.prefix,
+    skillBoundaryPrompt,
+  ]);
+  if (claudeSystemPrompt) {
     const combinedPath = path.join(skillsDir, "agent-instructions.md");
-    await fs.writeFile(combinedPath, loadedInstructions.prefix, "utf-8");
+    await fs.writeFile(combinedPath, claudeSystemPrompt, "utf-8");
     effectiveInstructionsFilePath = combinedPath;
   }
   const commandNotes = (() => {
+    const rudderMcpNote = "Configured first-party Rudder MCP tools for Claude Code.";
     if (!instructionsFilePath) {
       return [
         ...loadedInstructions.commandNotes,
+        rudderMcpNote,
         "Injected Rudder operating contract via --append-system-prompt-file.",
+        "Injected Rudder enabled-skill boundary via --append-system-prompt-file.",
         ...(imageAttachmentNote ? [imageAttachmentNote] : []),
       ];
     }
     if (!loadedInstructions.prefix) {
       return [
         ...loadedInstructions.commandNotes,
+        rudderMcpNote,
         ...(imageAttachmentNote ? [imageAttachmentNote] : []),
       ];
     }
     return [
       ...loadedInstructions.commandNotes,
+      rudderMcpNote,
       `Injected agent instructions via --append-system-prompt-file ${instructionsFilePath} (with path directive appended; relative references from ${instructionsFileDir}).`,
+      "Injected Rudder enabled-skill boundary via --append-system-prompt-file.",
       ...(imageAttachmentNote ? [imageAttachmentNote] : []),
     ];
   })();
@@ -681,12 +752,13 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     renderedPrompt,
   ]);
   const agentInstructionStack = joinPromptSections([
-    loadedInstructions.prefix,
+    claudeSystemPrompt,
     prompt,
   ]);
   const promptMetrics = {
     promptChars: prompt.length,
     ...loadedInstructions.metrics,
+    skillBoundaryPromptChars: skillBoundaryPrompt.length,
     bootstrapPromptChars: renderedBootstrapPrompt.length,
     sessionHandoffChars: sessionHandoffNote.length,
     heartbeatPromptChars: renderedPrompt.length,
@@ -704,7 +776,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     if (effectiveInstructionsFilePath) {
       args.push("--append-system-prompt-file", effectiveInstructionsFilePath);
     }
-    args.push("--settings", settingsPath, "--setting-sources", "user", "--strict-mcp-config");
+    args.push("--settings", settingsPath, "--setting-sources", "user", "--mcp-config", mcpConfigPath, "--strict-mcp-config");
     args.push("--add-dir", skillsDir);
     args.push("--add-dir", runtimeTmpDir);
     if (extraArgs.length > 0) args.push(...extraArgs);
@@ -742,6 +814,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
         promptMetrics,
         loadedSkills,
         realizedSkills: loadedSkills,
+        rudderMcp: rudderMcpRuntimeMetadata(),
         context,
       });
     }

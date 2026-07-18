@@ -6,15 +6,18 @@ import { fileURLToPath } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..", "..");
 const targetDir = path.join(repoRoot, "desktop", ".packaged", "server-package");
+const postgresRuntimeDir = path.join(repoRoot, "desktop", ".packaged", "postgres-18.4");
+const preparePostgresRuntimeScript = path.join(scriptDir, "prepare-postgres-runtime.mjs");
 const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
 const sourceManifestRoots = ["packages", "server", "cli"];
 
-function run(command, args, cwd) {
+function run(command, args, cwd, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
       stdio: "inherit",
       shell: process.platform === "win32",
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
     child.on("error", reject);
     child.on("exit", (code, signal) => {
@@ -129,6 +132,149 @@ async function normalizeSelfReference(packageDir) {
   await Promise.all(selfReferencePaths.map((selfReferencePath) => fs.rm(selfReferencePath, { force: true })));
 }
 
+function postgresRuntimePlatformSegment() {
+  const arch = process.env.RUDDER_DESKTOP_TARGET_ARCH || process.arch;
+  return `${process.platform}-${arch}`;
+}
+
+async function execFileAsync(command, args) {
+  const { execFile } = await import("node:child_process");
+  return await new Promise((resolve, reject) => {
+    execFile(command, args, { encoding: "utf8" }, (error, stdout, stderr) => {
+      if (error) {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+}
+
+async function preparePostgresRuntimeBinDir() {
+  const result = await execFileAsync(process.execPath, [preparePostgresRuntimeScript]);
+  const stdout = result.stdout.trim();
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const preparedBinDir = lines.at(-1);
+  if (!preparedBinDir) {
+    throw new Error("PostgreSQL 18.4 runtime preparation did not return a bin directory");
+  }
+  return preparedBinDir;
+}
+
+function debianSharedirCandidate(sourceBinDir) {
+  const normalized = path.resolve(sourceBinDir);
+  const parts = normalized.split(path.sep);
+  const libIndex = parts.lastIndexOf("lib");
+  if (libIndex < 0) return null;
+  if (parts[libIndex + 1] !== "postgresql") return null;
+  const version = parts[libIndex + 2];
+  if (!version || parts[libIndex + 3] !== "bin") return null;
+  const prefix = parts.slice(0, libIndex).join(path.sep) || path.sep;
+  return path.join(prefix, "share", "postgresql", version);
+}
+
+async function resolvePostgresTemplateDir(sourceBinDir) {
+  for (const candidatePath of [
+    path.join(sourceBinDir, "..", "share", "postgresql", "postgres.bki"),
+    path.join(sourceBinDir, "..", "share", "postgres.bki"),
+  ]) {
+    try {
+      await fs.access(candidatePath);
+      return path.dirname(candidatePath);
+    } catch {
+      // Try the next supported PostgreSQL archive layout.
+    }
+  }
+
+  const debianSharedir = debianSharedirCandidate(sourceBinDir);
+  if (debianSharedir) {
+    try {
+      await fs.access(path.join(debianSharedir, "postgres.bki"));
+      return debianSharedir;
+    } catch {
+      // Fall through to pg_config.
+    }
+  }
+
+  const pgConfigPath = path.join(sourceBinDir, process.platform === "win32" ? "pg_config.exe" : "pg_config");
+  try {
+    await fs.access(pgConfigPath);
+    const result = await execFileAsync(pgConfigPath, ["--sharedir"]);
+    const sharedir = result.stdout.trim();
+    if (sharedir) {
+      const candidatePath = path.join(sharedir, "postgres.bki");
+      await fs.access(candidatePath);
+      return sharedir;
+    }
+  } catch {
+    // Fall through to the standard missing-template error.
+  }
+
+  return null;
+}
+
+async function assertPostgresBinDirComplete(sourceBinDir) {
+  const requiredBinaries = ["initdb", "pg_ctl", "postgres"];
+  const missing = [];
+  for (const binary of requiredBinaries) {
+    const binaryName = process.platform === "win32" ? `${binary}.exe` : binary;
+    const binaryPath = path.join(sourceBinDir, binaryName);
+    try {
+      await fs.access(binaryPath);
+    } catch {
+      missing.push(binaryPath);
+    }
+  }
+  const templateDir = await resolvePostgresTemplateDir(sourceBinDir);
+  const expectedTemplatePath = path.join(sourceBinDir, "..", "share", "postgresql", "postgres.bki");
+  if (!templateDir) missing.push(expectedTemplatePath);
+  if (missing.length > 0) {
+    const hasMissingTemplate = missing.includes(expectedTemplatePath);
+    const requirement = hasMissingTemplate
+      ? "initdb, pg_ctl, postgres binaries, and PostgreSQL 18.4 initdb template files"
+      : "initdb, pg_ctl, and postgres binaries";
+    throw new Error(`RUDDER_POSTGRES_BIN_DIR must include PostgreSQL 18.4 ${requirement}; missing ${missing.join(", ")}`);
+  }
+  return { templateDir };
+}
+
+async function stagePostgresRuntimePayload() {
+  await fs.rm(postgresRuntimeDir, { recursive: true, force: true });
+
+  if (process.env.RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME !== "1") {
+    return;
+  }
+
+  let sourceBinDir = process.env.RUDDER_POSTGRES_BIN_DIR?.trim();
+  if (!sourceBinDir) {
+    if (process.env.RUDDER_SKIP_POSTGRES_RUNTIME_AUTO_PREPARE === "1") {
+      throw new Error(
+        "RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME=1 requires RUDDER_POSTGRES_BIN_DIR pointing at PostgreSQL 18.4 production binaries, or automatic preparation enabled.",
+      );
+    }
+    sourceBinDir = await preparePostgresRuntimeBinDir();
+  }
+
+  const { templateDir } = await assertPostgresBinDirComplete(sourceBinDir);
+  const postgresBinary = path.join(sourceBinDir, process.platform === "win32" ? "postgres.exe" : "postgres");
+  const versionResult = await execFileAsync(postgresBinary, ["--version"]);
+  const versionOutput = [versionResult.stdout, versionResult.stderr].filter(Boolean).join("\n");
+  if (!/\bPostgreSQL\)?\s+18\.4\b/i.test(versionOutput)) {
+    throw new Error(`RUDDER_POSTGRES_BIN_DIR must contain PostgreSQL 18.4 binaries; got ${versionOutput.trim() || "unknown version"}`);
+  }
+
+  const targetRuntimeDir = path.join(postgresRuntimeDir, postgresRuntimePlatformSegment());
+  await fs.mkdir(path.dirname(targetRuntimeDir), { recursive: true });
+  await fs.cp(path.resolve(sourceBinDir, ".."), targetRuntimeDir, { recursive: true, dereference: true });
+  const targetShareDir = path.join(targetRuntimeDir, "share");
+  const targetTemplateDir = path.join(targetShareDir, "postgresql");
+  await fs.rm(targetShareDir, { recursive: true, force: true });
+  await fs.mkdir(path.dirname(targetTemplateDir), { recursive: true });
+  await fs.cp(templateDir, targetTemplateDir, { recursive: true, dereference: true });
+}
+
 async function rewriteInternalPackages(targetDir) {
   const rudderDir = path.join(targetDir, "node_modules", "@rudderhq");
   try {
@@ -147,13 +293,18 @@ async function main() {
 
   const sourceManifestSnapshots = await snapshotSourcePackageManifests();
   try {
-    await run(pnpmBin, ["--filter", "@rudderhq/server", "--prod", "deploy", targetDir], repoRoot);
+    await run(pnpmBin, ["--filter", "@rudderhq/server", "--prod", "deploy", targetDir], repoRoot, {
+      env: {
+        PNPM_CONFIG_FORCE_LEGACY_DEPLOY: "true",
+      },
+    });
   } finally {
     await restoreSourcePackageManifests(sourceManifestSnapshots);
   }
   await rewritePublishedManifest(targetDir);
   await rewriteInternalPackages(targetDir);
   await normalizeSelfReference(targetDir);
+  await stagePostgresRuntimePayload();
 
   const deployedEntry = path.join(targetDir, "dist", "index.js");
   await fs.access(deployedEntry);

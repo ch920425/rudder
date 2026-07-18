@@ -1,13 +1,6 @@
 ---
 name: pr-local-preview-maintainer
-description: >
-  Check out a GitHub pull request into a local worktree, start it safely, verify
-  the local preview, and hand the user a URL. Use this skill whenever the user
-  asks to run, preview, review, or validate a PR locally, including commands
-  like `gh pr checkout <number>`, "把这个 PR 跑起来", "本地 worktree 看一下效果",
-  "让我 review 一下", or "启动 PR 预览". If the PR affects visible UI, use this
-  skill to capture screenshots before hand-off so the user can inspect the
-  shipped result, not just the URL.
+description: "Use when checking out, running, previewing, reviewing, or validating a GitHub pull request locally in a safe worktree, including PR preview URLs, local screenshots, readiness checks, logs, and cleanup instructions."
 ---
 
 # PR Local Preview Maintainer

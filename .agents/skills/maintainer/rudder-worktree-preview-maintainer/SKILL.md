@@ -1,12 +1,6 @@
 ---
 name: rudder-worktree-preview-maintainer
-description: >
-  Start the current Rudder checkout as a temporary managed preview, verify
-  readiness, and hand the user a stable URL, logs, and stop command. Use this
-  skill when the user asks to run the current branch, "把当前分支跑起来",
-  "运行起来我自己测试下", "本地看一下效果", or wants a background preview
-  handoff. Do not use it as the default Codex worktree isolation mechanism;
-  `pnpm dev` already auto-isolates Codex-managed worktrees.
+description: "Use when starting the current Rudder checkout as a temporary managed local preview with a stable URL, readiness check, logs, stop command, and cleanup path for manual inspection of the current branch or worktree."
 ---
 
 # Rudder Worktree Preview Maintainer
@@ -52,7 +46,7 @@ observed terminal state.
   `stop-rudder-dev-maintainer` instead.
 - The user is asking why Codex worktrees interfere, how normal development
   should be isolated, or whether `pnpm dev` is using the current worktree. In
-  that case inspect `scripts/dev-local-env.mjs`, `doc/DEVELOPING.md`, and the
+  that case inspect `scripts/dev-local-env.mjs`, `doc/engineering/DEVELOPING.md`, and the
   `/api/health` payload for the active dev runtime.
 - The user simply wants to develop inside the current Codex worktree. Use
   `pnpm dev`, which should auto-isolate Codex-managed worktrees, instead of

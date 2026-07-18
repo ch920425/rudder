@@ -7,7 +7,6 @@ import {
   buildRudderEnv,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
-  ensureLocalCliCredentialShimsInPath,
   ensurePathInEnv,
   ensureRudderCliInPath,
   ensureRudderSkillSymlink,
@@ -15,16 +14,16 @@ import {
   loadAgentInstructionsPrefix,
   parseObject,
   prepareAgentInstructionRuntimeContext,
+  pruneLegacyLocalCliCredentialHomeEntries,
   readRudderRuntimeSkillEntries,
   redactEnvForLogs,
-  removeMaintainerOnlySkillSymlinks,
+  removeUnselectedRudderSkillSymlinks,
   renderTemplate,
   resolveLocalOperatorHome,
   resolveRudderDesiredSkillNames,
   runChildProcess,
   selectPromptTemplate,
   shouldIncludeRuntimeHeartbeatInstructions,
-  syncLocalCliCredentialHomeEntries,
 } from "@rudderhq/agent-runtime-utils/server-utils";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -113,63 +112,25 @@ function nonEmpty(value: string | undefined): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-async function pathExists(candidate: string): Promise<boolean> {
-  return fs.access(candidate).then(() => true).catch(() => false);
-}
-
-async function ensureParentDir(target: string) {
-  await fs.mkdir(path.dirname(target), { recursive: true });
-}
-
-async function ensureSymlink(target: string, source: string) {
-  const existing = await fs.lstat(target).catch(() => null);
-  if (!existing) {
-    await ensureParentDir(target);
-    await fs.symlink(source, target);
-    return;
-  }
-  if (!existing.isSymbolicLink()) return;
-
-  const linkedPath = await fs.readlink(target).catch(() => null);
-  const resolvedLinkedPath = linkedPath ? path.resolve(path.dirname(target), linkedPath) : null;
-  if (resolvedLinkedPath === source) return;
-  await fs.unlink(target);
-  await ensureParentDir(target);
-  await fs.symlink(source, target);
-}
-
 function resolveManagedCursorSkillsDir(homeDir: string): string {
   return path.join(homeDir, ".cursor", "skills");
-}
-
-async function syncCursorSharedAuthEntries(sourceHome: string, targetHome: string) {
-  if (process.platform !== "darwin") return;
-  const sourceKeychains = path.join(sourceHome, "Library", "Keychains");
-  if (!(await pathExists(sourceKeychains))) return;
-  await ensureSymlink(path.join(targetHome, "Library", "Keychains"), sourceKeychains);
 }
 
 async function prepareManagedCursorHome(
   env: NodeJS.ProcessEnv,
   onLog: AgentRuntimeExecutionContext["onLog"],
   orgId: string,
-  sourceHomeOverride?: string | null,
 ): Promise<string> {
-  const sourceHome = path.resolve(
-    nonEmpty(sourceHomeOverride ?? undefined)
-      ?? nonEmpty(env.RUDDER_OPERATOR_HOME)
-      ?? nonEmpty(env.HOME)
-      ?? os.homedir(),
-  );
+  const sourceHome = path.resolve(nonEmpty(env.RUDDER_OPERATOR_HOME) ?? nonEmpty(env.HOME) ?? os.homedir());
   const targetHome = resolveManagedCursorHomeDir({ env }, orgId);
   if (targetHome === sourceHome) return targetHome;
 
   await fs.mkdir(resolveManagedCursorSkillsDir(targetHome), { recursive: true });
-  await syncCursorSharedAuthEntries(sourceHome, targetHome);
+  await pruneLegacyLocalCliCredentialHomeEntries({ targetHome, onLog });
 
   await onLog(
     "stdout",
-    `[rudder] Using Rudder-managed Cursor home "${targetHome}" (seeded from "${sourceHome}").\n`,
+    `[rudder] Using adapter-managed Cursor runtime state "${targetHome}" with operator HOME "${sourceHome}".\n`,
   );
   return targetHome;
 }
@@ -182,6 +143,7 @@ type EnsureCursorSkillsInjectedOptions = {
   skillsDir?: string | null;
   skillsEntries?: Array<{ key: string; runtimeName: string; source: string }>;
   skillsHome?: string;
+  desiredSkillNames?: string[];
   linkSkill?: (source: string, target: string) => Promise<void>;
 };
 
@@ -199,8 +161,6 @@ export async function ensureCursorSkillsInjected(
             source: path.join(options.skillsDir!, entry.name),
           }))
       : await readRudderRuntimeSkillEntries({}, __moduleDir));
-  if (skillsEntries.length === 0) return;
-
   const skillsHome = options.skillsHome ?? cursorSkillsHome();
   try {
     await fs.mkdir(skillsHome, { recursive: true });
@@ -211,9 +171,12 @@ export async function ensureCursorSkillsInjected(
     );
     return;
   }
-  const removedSkills = await removeMaintainerOnlySkillSymlinks(
+  const desiredSet = new Set(options.desiredSkillNames ?? skillsEntries.map((entry) => entry.key));
+  const selectedEntries = skillsEntries.filter((entry) => desiredSet.has(entry.key));
+  const removedSkills = await removeUnselectedRudderSkillSymlinks(
     skillsHome,
-    skillsEntries.map((entry) => entry.runtimeName),
+    selectedEntries.map((entry) => entry.runtimeName),
+    skillsEntries.map((entry) => entry.source),
   );
   for (const skillName of removedSkills) {
     await onLog(
@@ -222,7 +185,7 @@ export async function ensureCursorSkillsInjected(
     );
   }
   const linkSkill = options.linkSkill ?? ((source: string, target: string) => fs.symlink(source, target));
-  for (const entry of skillsEntries) {
+  for (const entry of selectedEntries) {
     const target = path.join(skillsHome, entry.runtimeName);
     try {
       const result = await ensureRudderSkillSymlink(entry.source, target, linkSkill);
@@ -315,8 +278,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     ...process.env,
   };
   const operatorHome = resolveLocalOperatorHome(sourceEnv);
-  const managedHome = await prepareManagedCursorHome({ ...sourceEnv, ...envConfigStrings }, onLog, agent.orgId, operatorHome);
-  await syncLocalCliCredentialHomeEntries({ sourceHome: operatorHome, targetHome: managedHome, onLog });
+  const managedHome = await prepareManagedCursorHome({ ...sourceEnv, ...envConfigStrings }, onLog, agent.orgId);
   const preparedGitIdentity = await ensureGitIdentityFileConfig({
     cwd,
     home: managedHome,
@@ -334,15 +296,16 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   }));
   const managedCursorSkillsDir = resolveManagedCursorSkillsDir(managedHome);
   await ensureCursorSkillsInjected(onLog, {
-    skillsEntries: selectedCursorSkillEntries,
+    skillsEntries: cursorSkillEntries,
     skillsHome: managedCursorSkillsDir,
+    desiredSkillNames: desiredCursorSkillNames,
   });
   const selectedSkillPrompt = await renderSelectedCursorSkillPrompt(onLog, managedCursorSkillsDir, selectedCursorSkillEntries);
   const hasExplicitApiKey =
     typeof envConfig.RUDDER_API_KEY === "string" && envConfig.RUDDER_API_KEY.trim().length > 0;
   const env: Record<string, string> = { ...buildRudderEnv(agent) };
-  env.HOME = managedHome;
-  env.USERPROFILE = managedHome;
+  env.HOME = operatorHome;
+  env.USERPROFILE = operatorHome;
   env.RUDDER_RUN_ID = runId;
   const wakeTaskId =
     (typeof context.taskId === "string" && context.taskId.trim().length > 0 && context.taskId.trim()) ||
@@ -418,8 +381,8 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     if (CURSOR_PROTECTED_ENV_KEYS.has(k)) continue;
     if (typeof v === "string") env[k] = v;
   }
-  env.HOME = managedHome;
-  env.USERPROFILE = managedHome;
+  env.HOME = operatorHome;
+  env.USERPROFILE = operatorHome;
   env.RUDDER_OPERATOR_HOME = operatorHome;
   if (!hasExplicitApiKey && authToken) {
     env.RUDDER_API_KEY = authToken;
@@ -432,13 +395,8 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     ),
   );
   const runtimeEnv = Object.fromEntries(
-    Object.entries(await ensureLocalCliCredentialShimsInPath({
-      operatorHome,
-      targetHome: managedHome,
-      cwd,
-      env: ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, effectiveEnv)),
-      onLog,
-    })).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    Object.entries(ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, effectiveEnv)))
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
   );
   const billingType = resolveCursorBillingType(runtimeEnv);
   if (typeof runtimeEnv.PATH === "string") env.PATH = runtimeEnv.PATH;

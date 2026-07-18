@@ -26,9 +26,14 @@ const settingsIndex = process.argv.indexOf("--settings");
 const settingsPath = settingsIndex >= 0 ? process.argv[settingsIndex + 1] : null;
 const settingSourcesIndex = process.argv.indexOf("--setting-sources");
 const settingSources = settingSourcesIndex >= 0 ? process.argv[settingSourcesIndex + 1] : null;
+const mcpConfigIndex = process.argv.indexOf("--mcp-config");
+const mcpConfigPath = mcpConfigIndex >= 0 ? process.argv[mcpConfigIndex + 1] : null;
 const managedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR ?? null;
 const managedClaudeSettingsPath = process.env.RUDDER_CLAUDE_HOME
   ? path.join(process.env.RUDDER_CLAUDE_HOME, ".claude", "settings.json")
+  : null;
+const managedClaudeMcpConfigPath = process.env.RUDDER_CLAUDE_HOME
+  ? path.join(process.env.RUDDER_CLAUDE_HOME, ".claude", "rudder-mcp.json")
   : null;
 const managedClaudeJsonPath = process.env.RUDDER_CLAUDE_HOME
   ? path.join(process.env.RUDDER_CLAUDE_HOME, ".claude.json")
@@ -54,11 +59,17 @@ const payload = {
   },
   settingsPath,
   settingSources,
+  mcpConfigPath,
   managedClaudeConfigDir,
   managedClaudeSettingsPath,
   managedClaudeSettings:
     managedClaudeSettingsPath && fs.existsSync(managedClaudeSettingsPath)
       ? fs.readFileSync(managedClaudeSettingsPath, "utf8")
+      : null,
+  managedClaudeMcpConfigPath,
+  managedClaudeMcpConfig:
+    managedClaudeMcpConfigPath && fs.existsSync(managedClaudeMcpConfigPath)
+      ? fs.readFileSync(managedClaudeMcpConfigPath, "utf8")
       : null,
   managedClaudeJsonPath,
   managedClaudeJsonExists: managedClaudeJsonPath ? fs.existsSync(managedClaudeJsonPath) : false,
@@ -121,6 +132,44 @@ function setOperatorHomeForTest(home: string) {
     if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
     else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
   };
+}
+
+async function createOperatorHomeSentinels(home: string) {
+  await fs.mkdir(path.join(home, ".ssh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".config", "gh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".npm"), { recursive: true });
+  await fs.mkdir(path.join(home, ".vscode"), { recursive: true });
+  await fs.writeFile(path.join(home, ".npmrc"), "//registry.example/:_authToken=secret\n", "utf8");
+  await fs.writeFile(path.join(home, ".git-credentials"), "https://token@example.invalid\n", "utf8");
+  await fs.writeFile(path.join(home, ".ssh", "config"), "Host example\n", "utf8");
+  await fs.writeFile(path.join(home, ".config", "gh", "hosts.yml"), "github.com: {}\n", "utf8");
+  await fs.writeFile(path.join(home, ".npm", "sentinel"), "operator npm cache\n", "utf8");
+  await fs.writeFile(path.join(home, ".vscode", "settings.json"), "{}\n", "utf8");
+}
+
+async function expectNoOperatorHomeSentinelsInManagedHome(managedHome: string) {
+  for (const relativePath of [
+    ".npmrc",
+    ".git-credentials",
+    ".ssh",
+    ".config/gh",
+    ".npm",
+    ".vscode",
+  ]) {
+    await expect(fs.lstat(path.join(managedHome, relativePath))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }
+}
+
+async function createLegacyManagedCredentialBridgeSentinels(operatorHome: string, managedHome: string) {
+  await fs.mkdir(managedHome, { recursive: true });
+  for (const relativePath of [".npmrc", ".git-credentials", ".ssh", ".config/gh", ".npm", ".vscode"]) {
+    const source = path.join(operatorHome, relativePath);
+    const target = path.join(managedHome, relativePath);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.symlink(source, target);
+  }
 }
 
 describe("claude execute", { timeout: 20_000 }, () => {
@@ -266,6 +315,12 @@ describe("claude execute", { timeout: 20_000 }, () => {
       expect(systemPrompt).toContain("# Tacit Memory");
       expect(systemPrompt).toContain("## Your Current Automations");
       expect(systemPrompt).toContain("# Rudder Heartbeat Instruction");
+      expect(systemPrompt).toContain("# Enabled Rudder Skills");
+      expect(systemPrompt).toContain("No optional Rudder skills are enabled for this run.");
+      expect(systemPrompt).toContain("Claude Code built-in/provider-native skills");
+      expect(systemPrompt).toContain("Use a plain newline-separated list. Do not use prose, bullets, Markdown, code spans, explanations, prefixes, or suffixes.");
+      expect(systemPrompt).toContain("If exactly one skill is listed, answer exactly that runtime skill name and nothing else.");
+      expect(systemPrompt).toContain("Do not list, summarize, or explain provider-native Claude Code skills or slash commands in that answer.");
       expect(systemPrompt.match(/## Your Current Automations/g)).toHaveLength(1);
       expect(systemPrompt.indexOf("# Agent Instructions")).toBeLessThan(systemPrompt.indexOf("# Agent Soul"));
       expect(systemPrompt.indexOf("# Agent Soul")).toBeLessThan(systemPrompt.indexOf("# Agent Tools"));
@@ -273,12 +328,14 @@ describe("claude execute", { timeout: 20_000 }, () => {
       expect(systemPrompt.indexOf("# Tacit Memory")).toBeLessThan(systemPrompt.indexOf("## Your Current Automations"));
       expect(systemPrompt.indexOf("## Your Current Automations")).toBeLessThan(systemPrompt.indexOf("## Current Time"));
       expect(systemPrompt.indexOf("## Current Time")).toBeLessThan(systemPrompt.indexOf("# Rudder Heartbeat Instruction"));
+      expect(systemPrompt.indexOf("# Rudder Heartbeat Instruction")).toBeLessThan(systemPrompt.indexOf("# Enabled Rudder Skills"));
       expect(agentInstructionStack).toContain(systemPrompt);
       expect(agentInstructionStack).toContain("Follow the rudder heartbeat.");
       expect(agentInstructionStack).toContain("# Agent Instructions");
       expect(agentInstructionStack).toContain("# Agent Soul");
       expect(agentInstructionStack).toContain("# Agent Tools");
       expect(agentInstructionStack).toContain("# Tacit Memory");
+      expect(agentInstructionStack).toContain("# Enabled Rudder Skills");
       expect(agentInstructionStack).not.toContain("## Agent Instruction:");
       expect(agentInstructionStack).toContain("## Your Current Automations");
       expect(agentInstructionStack).not.toContain("[startup context omitted from persisted prompt]");
@@ -419,9 +476,83 @@ describe("claude execute", { timeout: 20_000 }, () => {
 
       expect(result.exitCode).toBe(0);
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as {
+        appendedSystemPrompt: string | null;
         addDirSkillEntries: string[];
       };
       expect(capture.addDirSkillEntries).toContain("build-advisor");
+      expect(capture.appendedSystemPrompt).toContain("# Enabled Rudder Skills");
+      expect(capture.appendedSystemPrompt).toContain("- build-advisor");
+      expect(capture.appendedSystemPrompt).not.toContain("- build-advisor: adapter:claude_local:build-advisor");
+      expect(capture.appendedSystemPrompt).not.toContain("No optional Rudder skills are enabled");
+    } finally {
+      restoreEnv();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("mounts always-enabled Rudder bundled skills from runtime context", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-claude-bundled-skill-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "claude");
+    const capturePath = path.join(root, "capture.json");
+    const bundledSkillRoot = path.join(root, "bundled", "rudder");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(bundledSkillRoot, { recursive: true });
+    await fs.writeFile(path.join(bundledSkillRoot, "SKILL.md"), "---\nname: rudder\n---\n", "utf8");
+    await writeFakeClaudeCommand(commandPath);
+
+    const restoreEnv = setOperatorHomeForTest(root);
+
+    try {
+      const result = await execute({
+        runId: "run-claude-bundled-skill",
+        agent: {
+          id: "agent-bundled",
+          orgId: "organization-1",
+          name: "Claude Coder",
+          agentRuntimeType: "claude_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            HOME: root,
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          rudderRuntimeSkills: [
+            {
+              key: "bundled:rudder/rudder",
+              runtimeName: "rudder",
+              name: "rudder",
+              source: bundledSkillRoot,
+            },
+          ],
+          rudderSkillSync: {
+            desiredSkills: ["bundled:rudder/rudder"],
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as {
+        appendedSystemPrompt: string | null;
+        addDirSkillEntries: string[];
+      };
+      expect(capture.addDirSkillEntries).toContain("rudder");
+      expect(capture.appendedSystemPrompt).toContain("# Enabled Rudder Skills");
+      expect(capture.appendedSystemPrompt).toContain("- rudder");
+      expect(capture.appendedSystemPrompt).not.toContain("- rudder: bundled:rudder/rudder");
     } finally {
       restoreEnv();
       await fs.rm(root, { recursive: true, force: true });
@@ -435,8 +566,11 @@ describe("claude execute", { timeout: 20_000 }, () => {
     const capturePath = path.join(root, "capture.json");
     const sharedClaudeDir = path.join(root, ".claude");
     const sharedSkillsDir = path.join(sharedClaudeDir, "skills");
+    const managedHome = path.join(root, ".rudder", "instances", "default", "organizations", "organization-1", "claude-home");
     await fs.mkdir(workspace, { recursive: true });
     await fs.mkdir(sharedSkillsDir, { recursive: true });
+    await createOperatorHomeSentinels(root);
+    await createLegacyManagedCredentialBridgeSentinels(root, managedHome);
     await fs.writeFile(
       path.join(sharedClaudeDir, "settings.json"),
       JSON.stringify({
@@ -476,6 +610,11 @@ describe("claude execute", { timeout: 20_000 }, () => {
     const restoreEnv = setOperatorHomeForTest(root);
 
     try {
+      let commandNotes: string[] = [];
+      let promptMetrics: Record<string, number> = {};
+      let loadedSkills: unknown[] = [{ key: "before" }];
+      let realizedSkills: unknown[] = [{ key: "before" }];
+      let nativeDiscoverableSkills: unknown[] | undefined = [{ key: "before" }];
       const result = await execute({
         runId: "run-3",
         agent: {
@@ -500,13 +639,28 @@ describe("claude execute", { timeout: 20_000 }, () => {
           },
           promptTemplate: "Follow the rudder heartbeat.",
         },
-        context: {},
+        context: {
+          rudderWorkspace: {
+            orgWorkspaceRoot: path.join(root, "org-workspace"),
+            orgSkillsDir: path.join(root, "org-workspace", "skills"),
+            projectLibraryRoot: path.join(root, "org-workspace", "projects", "product"),
+            projectLibraryRelativePath: "projects/product",
+          },
+        },
         authToken: "run-jwt-token",
         onLog: async () => {},
+        onMeta: async (meta) => {
+          commandNotes = Array.isArray(meta.commandNotes) ? meta.commandNotes : [];
+          promptMetrics = meta.promptMetrics ?? {};
+          loadedSkills = meta.loadedSkills ?? [];
+          realizedSkills = meta.realizedSkills ?? [];
+          nativeDiscoverableSkills = meta.nativeDiscoverableSkills;
+        },
       });
 
       expect(result.exitCode).toBe(0);
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as {
+        appendedSystemPrompt: string | null;
         argv: string[];
         env: {
           HOME: string | null;
@@ -519,15 +673,17 @@ describe("claude execute", { timeout: 20_000 }, () => {
         };
         settingsPath: string | null;
         settingSources: string | null;
+        mcpConfigPath: string | null;
         managedClaudeConfigDir: string | null;
         managedClaudeSettingsPath: string | null;
         managedClaudeSettings: string | null;
+        managedClaudeMcpConfigPath: string | null;
+        managedClaudeMcpConfig: string | null;
         managedClaudeJsonPath: string | null;
         managedClaudeJsonExists: boolean;
         addDirSkillEntries: string[];
         runtimeTmpExists: boolean;
       };
-      const managedHome = path.join(root, ".rudder", "instances", "default", "organizations", "organization-1", "claude-home");
       const managedConfigDir = path.join(managedHome, ".claude");
       const runtimeTmpDir = path.join(managedHome, "runtime-tmp", "run-3");
       expect(capture.managedClaudeSettingsPath).toContain("/.rudder/instances/default/organizations/organization-1/claude-home/.claude/settings.json");
@@ -537,6 +693,7 @@ describe("claude execute", { timeout: 20_000 }, () => {
       expect(capture.env.RUDDER_CLAUDE_HOME).toBe(managedHome);
       expect(capture.env.RUDDER_RUNTIME_TMPDIR).toBe(runtimeTmpDir);
       expect(capture.env.CLAUDE_CONFIG_DIR).toBe(managedConfigDir);
+      await expectNoOperatorHomeSentinelsInManagedHome(managedHome);
       expect(capture.runtimeTmpExists).toBe(true);
       expect(capture.managedClaudeConfigDir).toBe(managedConfigDir);
       expect(capture.argv).toContain("--permission-mode");
@@ -545,9 +702,15 @@ describe("claude execute", { timeout: 20_000 }, () => {
       expect(capture.settingsPath).toBe(capture.managedClaudeSettingsPath);
       expect(capture.argv).toContain("--setting-sources");
       expect(capture.settingSources).toBe("user");
+      expect(capture.argv).toContain("--mcp-config");
+      expect(capture.mcpConfigPath).toBe(capture.managedClaudeMcpConfigPath);
       expect(capture.argv).toContain("--strict-mcp-config");
       const settingsStat = await fs.lstat(capture.managedClaudeSettingsPath!);
       expect(settingsStat.isSymbolicLink()).toBe(false);
+      expect(settingsStat.mode & 0o777).toBe(0o600);
+      const mcpConfigStat = await fs.lstat(capture.managedClaudeMcpConfigPath!);
+      expect(mcpConfigStat.isSymbolicLink()).toBe(false);
+      expect(mcpConfigStat.mode & 0o777).toBe(0o600);
       const managedSettings = JSON.parse(capture.managedClaudeSettings ?? "{}") as {
         env?: Record<string, string>;
         enabledPlugins?: unknown;
@@ -563,13 +726,53 @@ describe("claude execute", { timeout: 20_000 }, () => {
       expect(managedSettings.env).not.toHaveProperty("ENABLE_TOOL_SEARCH");
       expect(managedSettings.enabledPlugins).toBeUndefined();
       expect(managedSettings.hooks).toBeUndefined();
-      expect(managedSettings.mcpServers).toBeUndefined();
+      expect(managedSettings.mcpServers).toMatchObject({
+        "rudder-control-plane": {
+          command: expect.any(String),
+          args: expect.arrayContaining(["mcp-server"]),
+        },
+      });
+      const managedMcpConfig = JSON.parse(capture.managedClaudeMcpConfig ?? "{}") as {
+        mcpServers?: Record<string, { env?: Record<string, string> }>;
+      };
+      expect(managedMcpConfig.mcpServers).toMatchObject({
+        "rudder-control-plane": {
+          type: "stdio",
+          command: expect.any(String),
+          args: expect.arrayContaining(["mcp-server"]),
+          env: {
+            RUDDER_MCP_RUDDER_BIN: expect.any(String),
+          },
+        },
+      });
+      expect(managedMcpConfig.mcpServers?.["rudder-control-plane"]?.env).toMatchObject({
+        RUDDER_API_URL: "http://localhost:3100",
+        RUDDER_API_KEY: "run-jwt-token",
+        RUDDER_ORG_ID: "organization-1",
+        RUDDER_AGENT_ID: "agent-3",
+        RUDDER_RUN_ID: "run-3",
+        RUDDER_PROJECT_LIBRARY_PATH: "projects/product",
+      });
       expect(managedSettings.permissions).toBeUndefined();
       expect(capture.managedClaudeJsonPath).toContain("/.rudder/instances/default/organizations/organization-1/claude-home/.claude.json");
       expect(capture.managedClaudeJsonExists).toBe(false);
       expect(capture.argv).toContain("--add-dir");
       expect(capture.argv).toContain(runtimeTmpDir);
       expect(capture.addDirSkillEntries).not.toContain("user-skill.txt");
+      expect(capture.appendedSystemPrompt).toContain("# Enabled Rudder Skills");
+      expect(capture.appendedSystemPrompt).toContain("No optional Rudder skills are enabled for this run.");
+      expect(capture.appendedSystemPrompt).toContain("Claude Code built-in/provider-native skills");
+      expect(capture.appendedSystemPrompt).toContain("Use a plain newline-separated list. Do not use prose, bullets, Markdown, code spans, explanations, prefixes, or suffixes.");
+      expect(capture.appendedSystemPrompt).toContain("If exactly one skill is listed, answer exactly that runtime skill name and nothing else.");
+      expect(capture.appendedSystemPrompt).toContain("Do not list, summarize, or explain provider-native Claude Code skills or slash commands in that answer.");
+      expect(capture.appendedSystemPrompt).not.toContain("host-global-skill");
+      expect(capture.appendedSystemPrompt).not.toContain("user-skill");
+      expect(commandNotes).toContain("Injected Rudder enabled-skill boundary via --append-system-prompt-file.");
+      expect(promptMetrics.skillBoundaryPromptChars).toBeGreaterThan(0);
+      expect(loadedSkills).toEqual([]);
+      expect(realizedSkills).toEqual([]);
+      expect(nativeDiscoverableSkills).toBeUndefined();
+      expect(commandNotes).toContain("Configured first-party Rudder MCP tools for Claude Code.");
     } finally {
       restoreEnv();
       await fs.rm(path.join(root, ".rudder"), { recursive: true, force: true });
@@ -851,12 +1054,16 @@ describe("claude execute", { timeout: 20_000 }, () => {
         argv: string[];
         settingsPath: string | null;
         settingSources: string | null;
+        mcpConfigPath: string | null;
         managedClaudeSettingsPath: string | null;
+        managedClaudeMcpConfigPath: string | null;
         addDirSkillEntries: string[];
       };
       expect(capture.argv).not.toContain(hostileSettingsPath);
       expect(capture.argv).not.toContain(hostileAddDir);
-      expect(capture.argv).not.toContain("--mcp-config");
+      expect(capture.argv).not.toContain(path.join(root, "hostile-mcp.json"));
+      expect(capture.argv).toContain("--mcp-config");
+      expect(capture.mcpConfigPath).toBe(capture.managedClaudeMcpConfigPath);
       expect(capture.argv).not.toContain("--plugin-dir");
       expect(capture.argv).not.toContain("--no-strict-mcp-config");
       expect(capture.argv).not.toContain("--dangerously-skip-permissions");

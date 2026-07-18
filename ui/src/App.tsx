@@ -7,6 +7,7 @@ import { accessApi } from "./api/access";
 import { agentsApi } from "./api/agents";
 import { authApi } from "./api/auth";
 import { healthApi } from "./api/health";
+import { DesktopReleaseNotesDialog } from "./components/DesktopReleaseNotesDialog";
 import { DesktopUpdatePromptBridge } from "./components/DesktopUpdatePromptBridge";
 import { DesktopUpdateStatusCard } from "./components/DesktopUpdateStatusCard";
 import { DesktopSettingsModalFrame, Layout } from "./components/Layout";
@@ -23,7 +24,7 @@ import {
   resolveDefaultInstanceSettingsPath,
 } from "./lib/instance-settings";
 import { shouldRedirectOrganizationlessRouteToOnboarding } from "./lib/onboarding-route";
-import { findOrganizationByPrefix } from "./lib/organization-routes";
+import { DEFAULT_ORGANIZATION_HOME_PATH, findOrganizationByPrefix } from "./lib/organization-routes";
 import { getOrganizationSettingsPath } from "./lib/organization-settings-path";
 import { queryKeys } from "./lib/queryKeys";
 import {
@@ -33,6 +34,7 @@ import {
   readSettingsOverlayBackgroundPath,
   readStoredSettingsOverlayBackgroundPath,
 } from "./lib/settings-overlay-state";
+import { legacySkillRouteToLibraryHref } from "./lib/skill-library-routes";
 import { agentUrl } from "./lib/utils";
 import { Activity } from "./pages/Activity";
 import { AgentDetail } from "./pages/AgentDetail";
@@ -49,6 +51,7 @@ import { Dashboard } from "./pages/Dashboard";
 import { GoalDetail } from "./pages/GoalDetail";
 import { Goals } from "./pages/Goals";
 import { InstanceAboutSettings } from "./pages/InstanceAboutSettings";
+import { InstanceAppearanceSettings } from "./pages/InstanceAppearanceSettings";
 import { InstanceGeneralSettings } from "./pages/InstanceGeneralSettings";
 import { InstanceLangfuseSettings } from "./pages/InstanceLangfuseSettings";
 import { InstanceNotificationsSettings } from "./pages/InstanceNotificationsSettings";
@@ -66,7 +69,6 @@ import { OrganizationHeartbeats } from "./pages/OrganizationHeartbeats";
 import { OrganizationImport } from "./pages/OrganizationImport";
 import { OrganizationResources } from "./pages/OrganizationResources";
 import { OrganizationSettings } from "./pages/OrganizationSettings";
-import { OrganizationSkills } from "./pages/OrganizationSkills";
 import { OrganizationWorkspaceBackups } from "./pages/OrganizationWorkspaceBackups";
 import { OrgChart } from "./pages/OrgChart";
 import { PluginManager } from "./pages/PluginManager";
@@ -183,7 +185,7 @@ function AgentsEntryRedirect() {
 function boardRoutes() {
   return (
     <>
-      <Route index element={<Navigate to="dashboard" replace />} />
+      <Route index element={<Navigate to={DEFAULT_ORGANIZATION_HOME_PATH.slice(1)} replace />} />
       <Route path="dashboard" element={<Dashboard />} />
       <Route path="dashboard/calendar" element={<CalendarPage />} />
       <Route path="onboarding" element={<OnboardingRoutePage />} />
@@ -197,7 +199,7 @@ function boardRoutes() {
       <Route path="workspaces/backups" element={<OrganizationWorkspaceBackups />} />
       <Route path="organization/export/*" element={<OrganizationExport />} />
       <Route path="organization/import" element={<OrganizationImport />} />
-      <Route path="skills/*" element={<OrganizationSkills />} />
+      <Route path="skills/*" element={<LegacySkillsRedirect />} />
       <Route path="settings" element={<LegacySettingsRedirect />} />
       <Route path="settings/*" element={<LegacySettingsRedirect />} />
       <Route path="plugins/:pluginId" element={<PluginPage />} />
@@ -338,6 +340,11 @@ function LegacyWorkspacesRedirect() {
   return <Navigate to={`/library${location.search}${location.hash}`} replace />;
 }
 
+function LegacySkillsRedirect() {
+  const { "*": routePath } = useParams<{ "*": string }>();
+  return <Navigate to={legacySkillRouteToLibraryHref(routePath)} replace />;
+}
+
 function LegacyOrganizationsRedirect() {
   const location = useLocation();
   const { orgPrefix } = useParams<{ orgPrefix?: string }>();
@@ -413,7 +420,7 @@ function OrganizationRootRedirect() {
     return <NoOrganizationsStartPage />;
   }
 
-  return <Navigate to={`/${targetOrganization.issuePrefix}/dashboard`} replace />;
+  return <Navigate to={`/${targetOrganization.issuePrefix}${DEFAULT_ORGANIZATION_HOME_PATH}`} replace />;
 }
 
 function UnprefixedBoardRedirect() {
@@ -474,7 +481,7 @@ function DesktopSettingsOverlayLayout() {
     selectedOrganization,
   } = useOrganization();
   const { viewedOrganization } = useViewedOrganization();
-  const backgroundPath = readSettingsOverlayBackgroundPath(location.state) ?? "/dashboard";
+  const backgroundPath = readSettingsOverlayBackgroundPath(location.state) ?? DEFAULT_ORGANIZATION_HOME_PATH;
   const overlayState = preserveSettingsOverlayState(location.state);
 
   useEffect(() => {
@@ -545,6 +552,7 @@ export function App() {
             <Route path="profile" element={<InstanceProfileSettings />} />
             <Route path="shortcuts" element={<InstanceShortcutsSettings />} />
             <Route path="general" element={<InstanceGeneralSettings />} />
+            <Route path="appearance" element={<InstanceAppearanceSettings />} />
             <Route path="notifications" element={<InstanceNotificationsSettings />} />
             <Route path="langfuse" element={<InstanceLangfuseSettings />} />
             <Route path="about" element={<InstanceAboutSettings />} />
@@ -606,6 +614,7 @@ export function App() {
               <Route path="profile" element={<InstanceProfileSettings />} />
               <Route path="shortcuts" element={<InstanceShortcutsSettings />} />
               <Route path="general" element={<InstanceGeneralSettings />} />
+              <Route path="appearance" element={<InstanceAppearanceSettings />} />
               <Route path="notifications" element={<InstanceNotificationsSettings />} />
               <Route path="langfuse" element={<InstanceLangfuseSettings />} />
               <Route path="about" element={<InstanceAboutSettings />} />
@@ -621,6 +630,7 @@ export function App() {
       ) : null}
       <OnboardingWizard />
       <ProductTourOverlay />
+      <DesktopReleaseNotesDialog />
       <DesktopUpdatePromptBridge />
       <ToastViewport />
       <DesktopUpdateStatusCard />

@@ -26,7 +26,7 @@ import {
   resolveDefaultSettingsPath,
 } from "../lib/instance-settings";
 import { resolveInAppBackStackTargetIndex } from "../lib/navigation-back-stack";
-import { findOrganizationByPrefix, toOrganizationRelativePath } from "../lib/organization-routes";
+import { DEFAULT_ORGANIZATION_HOME_PATH, findOrganizationByPrefix, toOrganizationRelativePath } from "../lib/organization-routes";
 import { shouldSyncOrganizationSelectionFromRoute } from "../lib/organization-selection";
 import { rememberPrimaryRailPath } from "../lib/primary-rail-memory";
 import { RUDDER_DOCS_URL } from "../lib/product-links";
@@ -98,20 +98,20 @@ function readRememberedSettingsPath(canManageAdminSettings: boolean): string {
 }
 
 function readRememberedWorkspacePath(): string {
-  if (typeof window === "undefined") return "/dashboard";
+  if (typeof window === "undefined") return DEFAULT_ORGANIZATION_HOME_PATH;
   try {
     const stored = window.localStorage.getItem(LAST_WORKSPACE_PATH_KEY);
-    if (!stored) return "/dashboard";
+    if (!stored) return DEFAULT_ORGANIZATION_HOME_PATH;
     const relativePath = toOrganizationRelativePath(stored);
     if (
       relativePath.startsWith("/instance/")
       || relativePath.startsWith("/organization/settings")
     ) {
-      return "/dashboard";
+      return DEFAULT_ORGANIZATION_HOME_PATH;
     }
     return relativePath;
   } catch {
-    return "/dashboard";
+    return DEFAULT_ORGANIZATION_HOME_PATH;
   }
 }
 
@@ -163,11 +163,11 @@ export function DesktopSettingsModalFrame({
       >
         <SettingsSidebar showBackButton={false} variant="modal" />
         <section className="settings-modal-main flex min-h-0 min-w-0 flex-1 flex-col">
-          <div className="flex h-9 shrink-0 items-center justify-end px-3">
+          <div className="flex h-12 shrink-0 items-center justify-end px-4">
             <Button
               variant="ghost"
               size="icon-sm"
-              className="text-muted-foreground"
+              className="size-8 rounded-full text-muted-foreground"
               onClick={onClose}
               aria-label={t("common.closeSidebar")}
               title={t("common.closeSidebar")}
@@ -203,7 +203,7 @@ function getWorkspaceColumnFamily(relativePath: string): WorkspaceColumnFamily |
   if (/^\/(?:dashboard\/calendar|calendar)(?:\/|$)/.test(relativePath)) return "calendar";
   if (/^\/projects(?:\/|$)/.test(relativePath)) return "org";
   if (/^\/agents(?:\/|$)/.test(relativePath)) return "agents";
-  if (/^\/(?:org|library|resources|heartbeats|workspaces|goals|skills|costs|activity)(?:\/|$)/.test(relativePath)) return "org";
+  if (/^\/(?:dashboard|org|library|resources|heartbeats|workspaces|goals|skills|costs|activity)(?:\/|$)/.test(relativePath)) return "org";
   return null;
 }
 
@@ -282,7 +282,7 @@ export function Layout() {
   );
   const useMiddleContextColumn = useMemo(
     () =>
-      /^\/(?:chat|messenger|issues|calendar|dashboard\/calendar|agents|projects|org|library|resources|heartbeats|workspaces|goals|skills|costs|activity)(?:\/|$)/.test(relativeBoardPath),
+      /^\/(?:chat|messenger|issues|calendar|dashboard|agents|projects|org|library|resources|heartbeats|workspaces|goals|skills|costs|activity)(?:\/|$)/.test(relativeBoardPath),
     [relativeBoardPath],
   );
   const isWorkspaceBackupsRoute = useMemo(
@@ -294,6 +294,8 @@ export function Layout() {
     [relativeBoardPath],
   );
   const isChatRoute = useMemo(() => /^\/chat(?:\/|$)/.test(relativeBoardPath), [relativeBoardPath]);
+  const isMessengerRoute = useMemo(() => /^\/messenger(?:\/|$)/.test(relativeBoardPath), [relativeBoardPath]);
+  const useFramelessWorkspaceMain = isLibraryRoute || isChatRoute || isMessengerRoute;
   const isProjectsRoute = useMemo(() => /^\/projects(?:\/|$)/.test(relativeBoardPath), [relativeBoardPath]);
   const hasActiveChatConversation = useMemo(
     () => /\/chat\/[^/]+/.test(relativeBoardPath),
@@ -350,8 +352,8 @@ export function Layout() {
     refetchIntervalInBackground: true,
   });
   const { data: activeChats } = useQuery({
-    queryKey: queryKeys.chats.list(selectedOrganizationId ?? "__none__", "active"),
-    queryFn: () => chatsApi.list(selectedOrganizationId!),
+    queryKey: queryKeys.chats.listPreview(selectedOrganizationId ?? "__none__", "active", 40),
+    queryFn: () => chatsApi.list(selectedOrganizationId!, "active", { limit: 40 }),
     enabled: isChatRoute && !!selectedOrganizationId,
   });
   const { data: visibleProjects } = useQuery({
@@ -603,7 +605,7 @@ export function Layout() {
   const showIntegratedCardHeaders = showDesktopWorkspaceShell;
   const showDesktopSettingsModal = !isMobile && isSettingsRoute;
   const shellMainPaddingClass = showDesktopWorkspaceShell
-    ? isLibraryRoute
+    ? useFramelessWorkspaceMain
       ? "p-0"
       : "px-2 py-1.5 md:px-3.5 md:py-2.5 lg:px-5 lg:py-3"
     : "px-2.5 py-1.5 md:px-3 md:py-2 lg:px-4 lg:py-2.5";
@@ -804,7 +806,7 @@ export function Layout() {
                 {isSettingsRoute ? (
                   <Button variant="ghost" size="icon-sm" className="text-muted-foreground shrink-0" asChild>
                     <Link
-                      to="/dashboard"
+                      to={DEFAULT_ORGANIZATION_HOME_PATH}
                       aria-label={t("common.backToWorkspace")}
                       title={t("common.backToWorkspace")}
                       onClick={() => {
@@ -948,10 +950,10 @@ export function Layout() {
                       className={cn(
                         "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
                         "workspace-main-card",
-                        isLibraryRoute && "workspace-main-card--frameless",
+                        useFramelessWorkspaceMain && "workspace-main-card--frameless",
                       )}
                     >
-                      {!isLibraryRoute ? (
+                      {!useFramelessWorkspaceMain ? (
                         <div data-testid="workspace-main-header" className="shrink-0">
                           <BreadcrumbBar desktopChrome={macDesktopShell} variant="card" />
                         </div>
@@ -965,7 +967,7 @@ export function Layout() {
                           shellMainPaddingClass,
                           isMobile
                             ? "overflow-visible pb-[calc(5rem+env(safe-area-inset-bottom))]"
-                            : isLibraryRoute
+                            : useFramelessWorkspaceMain
                               ? "overflow-hidden"
                               : "overflow-auto",
                         )}

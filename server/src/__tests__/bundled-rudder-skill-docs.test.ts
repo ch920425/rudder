@@ -33,7 +33,7 @@ describe("bundled rudder skill docs", () => {
     expect(contents).toContain("ownership, checkout, approvals, comments, reviews, Library handoffs, and");
     expect(contents).toContain("## Control-Plane Rails");
     expect(contents).toContain("## Essential Commands");
-    expect(contents).toContain("Use `references/cli-reference.md` for the stable command catalog");
+    expect(contents).toContain("Use `references/cli-reference.md` for the stable MCP + CLI fallback catalog");
     expect(contents).toContain("read `references/organization-skills.md`");
   });
 
@@ -50,8 +50,8 @@ describe("bundled rudder skill docs", () => {
       /Never retry a `409` from checkout/,
       /Never look for unassigned work/,
       /rudder issue context "<issue-id-or-identifier>" --json/,
-      /issue_passive_followup` as close-out governance/,
-      /issue_review_closeout_missing` as review close-out governance/,
+      /issue_passive_followup` as issue follow-up/,
+      /issue_review_closeout_missing` as review follow-up/,
       /not assigned to you/,
       /user-owned\s+or unassigned issues/,
       /comment's actual content/,
@@ -75,7 +75,25 @@ describe("bundled rudder skill docs", () => {
     expect(contents).toContain("Do not rely on free-form");
     expect(contents).toContain('Add `--image "<path>"');
     expect(contents).toContain('rudder library file ref "$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>" --json');
+    expect(contents).toContain('rudder library file ref "artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>" --json');
+    expect(contents).toContain("library:artifacts/YYYY-MM-DD/<conversation-title>/");
+    expect(contents).toContain("Do not choose an existing project, such as Getting Started");
     expect(contents).toContain("`markdownLink`");
+  });
+
+  it("keeps linked Library references aligned with no-project artifacts fallback", async () => {
+    const docs = [
+      "server/resources/bundled-skills/rudder/SKILL.md",
+      "server/resources/bundled-skills/rudder/references/api-reference.md",
+      "server/resources/bundled-skills/rudder/references/cli-reference.md",
+    ];
+
+    for (const doc of docs) {
+      const contents = await fs.readFile(path.join(process.cwd(), doc), "utf8");
+      expect(contents, doc).toContain("artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>");
+      expect(contents, doc).toContain('rudder library file ref "artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>" --json');
+      expect(contents, doc).not.toContain('If `$RUDDER_PROJECT_LIBRARY_ROOT` is unset or inaccessible, use\n`rudder library file get/put "$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>"`');
+    }
   });
 
   it("keeps organization skill details delegated and assignment semantics explicit", async () => {

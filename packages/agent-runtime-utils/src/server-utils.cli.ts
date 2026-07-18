@@ -31,6 +31,21 @@ export function prependPathEntry(env: NodeJS.ProcessEnv, entry: string): NodeJS.
   };
 }
 
+function killChildProcessTree(child: ChildProcessWithEvents, force: boolean): void {
+  if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+    const args = ["/pid", String(child.pid), "/t"];
+    if (force) args.push("/f");
+    const killer = spawn("taskkill.exe", args, {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    killer.on("error", () => {});
+    return;
+  }
+
+  child.kill(force ? "SIGKILL" : "SIGTERM");
+}
+
 export async function findAncestorWithFile(
   startDir: string,
   relativePath: string,
@@ -558,6 +573,57 @@ export async function syncLocalCliCredentialHomeEntries(input: {
   return { linked, skipped };
 }
 
+export async function pruneLegacyLocalCliCredentialHomeEntries(input: {
+  targetHome: string;
+  entries?: readonly string[];
+  onLog?: ((stream: "stdout" | "stderr", chunk: string) => Promise<void>) | null;
+}): Promise<{ removed: string[]; skipped: string[] }> {
+  const targetHome = path.resolve(input.targetHome);
+  const removed: string[] = [];
+  const skipped: string[] = [];
+  const entries = input.entries ?? [
+    ...DEFAULT_LOCAL_CLI_CREDENTIAL_HOME_ENTRIES,
+    ".npm",
+    ".vscode",
+  ];
+
+  for (const relativeEntry of entries) {
+    const target = path.join(targetHome, relativeEntry);
+    const existing = await fs.lstat(target).catch(() => null);
+    if (!existing) continue;
+
+    try {
+      if (existing.isSymbolicLink()) {
+        await fs.unlink(target);
+        removed.push(relativeEntry);
+        continue;
+      }
+      if (existing.isDirectory() && await directoryIsEmpty(target)) {
+        await fs.rmdir(target);
+        removed.push(relativeEntry);
+        continue;
+      }
+      if (existing.isFile() && existing.size === 0) {
+        await fs.unlink(target);
+        removed.push(relativeEntry);
+        continue;
+      }
+      skipped.push(relativeEntry);
+    } catch {
+      skipped.push(relativeEntry);
+    }
+  }
+
+  if (input.onLog && removed.length > 0) {
+    await input.onLog(
+      "stdout",
+      `[rudder] Removed ${removed.length} legacy local CLI credential bridge entr${removed.length === 1 ? "y" : "ies"} from adapter-managed runtime state ${targetHome}: ${removed.join(", ")}\n`,
+    );
+  }
+
+  return { removed, skipped };
+}
+
 export async function writeOperatorHomeShim(input: {
   shimDir: string;
   command: string;
@@ -755,31 +821,62 @@ export async function removeMaintainerOnlySkillSymlinks(
   skillsHome: string,
   allowedSkillNames: Iterable<string>,
 ): Promise<string[]> {
+  return removeUnselectedRudderSkillSymlinks(skillsHome, allowedSkillNames);
+}
+
+async function readRudderMaterializedSkillSource(target: string): Promise<string | null> {
+  const manifestPath = path.join(target, ".rudder", "materialized-skill.json");
+  const raw = await fs.readFile(manifestPath, "utf8").catch(() => null);
+  if (!raw) return null;
+  try {
+    const parsed = parseObject(JSON.parse(raw));
+    const sourcePath = asString(parsed.sourcePath, "").trim();
+    return sourcePath.length > 0 ? path.resolve(sourcePath) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function removeUnselectedRudderSkillSymlinks(
+  skillsHome: string,
+  allowedSkillNames: Iterable<string>,
+  knownSkillSources: Iterable<string> = [],
+): Promise<string[]> {
   const allowed = new Set(Array.from(allowedSkillNames));
+  const knownSources = new Set(
+    Array.from(knownSkillSources)
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .map((value) => path.resolve(value)),
+  );
   try {
     const entries = await fs.readdir(skillsHome, { withFileTypes: true });
     const removed: string[] = [];
     for (const entry of entries) {
-      if (allowed.has(entry.name)) continue;
-
       const target = path.join(skillsHome, entry.name);
       const existing = await fs.lstat(target).catch(() => null);
-      if (!existing?.isSymbolicLink()) continue;
+      if (!existing) continue;
 
-      const linkedPath = await fs.readlink(target).catch(() => null);
-      if (!linkedPath) continue;
+      let isRudderManagedSkill = false;
+      if (existing.isSymbolicLink()) {
+        const linkedPath = await fs.readlink(target).catch(() => null);
+        if (!linkedPath) continue;
 
-      const resolvedLinkedPath = path.isAbsolute(linkedPath)
-        ? linkedPath
-        : path.resolve(path.dirname(target), linkedPath);
-      if (
-        !isMaintainerOnlySkillTarget(linkedPath) &&
-        !isMaintainerOnlySkillTarget(resolvedLinkedPath)
-      ) {
-        continue;
+        const resolvedLinkedPath = path.isAbsolute(linkedPath)
+          ? linkedPath
+          : path.resolve(path.dirname(target), linkedPath);
+        isRudderManagedSkill =
+          knownSources.has(path.resolve(resolvedLinkedPath)) ||
+          isMaintainerOnlySkillTarget(linkedPath) ||
+          isMaintainerOnlySkillTarget(resolvedLinkedPath);
+      } else if (existing.isDirectory()) {
+        const materializedSource = await readRudderMaterializedSkillSource(target);
+        isRudderManagedSkill = materializedSource !== null && knownSources.has(materializedSource);
       }
+      if (!isRudderManagedSkill) continue;
+      if (allowed.has(entry.name)) continue;
 
-      await fs.unlink(target);
+      await fs.rm(target, { recursive: true, force: true });
       removed.push(entry.name);
     }
 
@@ -911,10 +1008,10 @@ export async function runChildProcess(
           opts.timeoutSec > 0
             ? setTimeout(() => {
                 timedOut = true;
-                child.kill("SIGTERM");
+                killChildProcessTree(child, false);
                 setTimeout(() => {
                   if (isChildProcessAlive(child)) {
-                    child.kill("SIGKILL");
+                    killChildProcessTree(child, true);
                   }
                 }, Math.max(1, opts.graceSec) * 1000);
               }, opts.timeoutSec * 1000)
@@ -924,10 +1021,10 @@ export async function runChildProcess(
         if (opts.abortSignal) {
           const onAbort = () => {
             aborted = true;
-            child.kill("SIGTERM");
+            killChildProcessTree(child, false);
             setTimeout(() => {
               if (isChildProcessAlive(child)) {
-                child.kill("SIGKILL");
+                killChildProcessTree(child, true);
               }
             }, Math.max(1, opts.graceSec) * 1000);
           };

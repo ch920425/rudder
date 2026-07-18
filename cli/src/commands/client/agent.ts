@@ -19,6 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildAgentCliCapabilitiesManifest,
+  buildAgentV1McpToolsManifest,
   formatAgentCliCapabilitiesHumanReadable,
   getAgentCliCapabilities,
   getAgentCliCapabilityById,
@@ -122,6 +123,20 @@ export function formatAgentConfigurationListRow(row: AgentConfigurationRow): str
     agentRuntimeType: row.agentRuntimeType,
     reportsTo: row.reportsTo,
     updatedAt: row.updatedAt,
+  });
+}
+
+export function formatAgentListRow(row: Agent): string {
+  return formatInlineRecord({
+    shortRef: row.shortRef,
+    id: row.id,
+    name: row.name,
+    title: row.title,
+    status: row.status,
+    role: row.role,
+    reportsTo: row.reportsTo,
+    budgetMonthlyCents: row.budgetMonthlyCents,
+    spentMonthlyCents: row.spentMonthlyCents,
   });
 }
 
@@ -331,7 +346,10 @@ export function registerAgentCommands(program: Command): void {
             contract === "all" ? true : entry.contract === contract);
 
           if (opts.json) {
-            printOutput(buildAgentCliCapabilitiesManifest(contract), { json: true });
+            printOutput({
+              ...buildAgentCliCapabilitiesManifest(contract),
+              mcp: buildAgentV1McpToolsManifest("agent-v1"),
+            }, { json: true });
             return;
           }
 
@@ -363,18 +381,7 @@ export function registerAgentCommands(program: Command): void {
           }
 
           for (const row of rows) {
-            console.log(
-              formatInlineRecord({
-                shortRef: row.shortRef,
-                id: row.id,
-                name: row.name,
-                role: row.role,
-                status: row.status,
-                reportsTo: row.reportsTo,
-                budgetMonthlyCents: row.budgetMonthlyCents,
-                spentMonthlyCents: row.spentMonthlyCents,
-              }),
-            );
+            console.log(formatAgentListRow(row));
           }
         } catch (err) {
           handleCommandError(err);

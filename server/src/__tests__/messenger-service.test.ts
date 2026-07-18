@@ -1,12 +1,16 @@
 import {
   activityLog,
+  agentIntegrationChatBindings,
+  agentIntegrations,
   agents,
   applyPendingMigrations,
   approvalComments,
   approvals,
   assets,
   chatConversations,
+  chatGenerations,
   chatMessages,
+  chatQueuedMessages,
   createDb,
   documents,
   ensurePostgresDatabase,
@@ -21,9 +25,10 @@ import {
   messengerCustomGroups,
   messengerThreadUserStates,
   organizations,
+  organizationSecrets,
   projects,
 } from "@rudderhq/db";
-import { deriveOrganizationUrlKey } from "@rudderhq/shared";
+import { deriveOrganizationUrlKey, MESSENGER_FORK_GROUP_DEFAULT_ICON } from "@rudderhq/shared";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -134,7 +139,10 @@ describe("messengerService and issue follows", () => {
     await db.delete(messengerCustomGroupEntries);
     await db.delete(messengerCustomGroups);
     await db.delete(messengerThreadUserStates);
+    await db.delete(chatQueuedMessages);
     await db.delete(chatMessages);
+    await db.delete(chatGenerations);
+    await db.delete(agentIntegrationChatBindings);
     await db.delete(chatConversations);
     await db.delete(assets);
     await db.delete(approvalComments);
@@ -148,6 +156,8 @@ describe("messengerService and issue follows", () => {
     await db.delete(documents);
     await db.delete(issues);
     await db.delete(projects);
+    await db.delete(agentIntegrations);
+    await db.delete(organizationSecrets);
     await db.delete(agents);
     await db.delete(organizations);
   });
@@ -157,6 +167,116 @@ describe("messengerService and issue follows", () => {
     if (dataDir) {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it("keeps queue snapshots read-only when a DB active generation has no local owner", async () => {
+    const orgId = randomUUID();
+    const conversationId = randomUUID();
+    const generationId = randomUUID();
+    const queuedMessageId = randomUUID();
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Stale Generation Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Stale Generation Org"),
+      issuePrefix: `S${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(chatConversations).values({
+      id: conversationId,
+      orgId,
+      title: "Stale generation chat",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+    });
+    await db.insert(chatGenerations).values({
+      id: generationId,
+      orgId,
+      conversationId,
+      status: "active",
+    });
+    await db.insert(chatMessages).values({
+      id: randomUUID(),
+      orgId,
+      conversationId,
+      role: "assistant",
+      kind: "message",
+      status: "streaming",
+      body: "",
+    });
+    await db.insert(chatQueuedMessages).values({
+      id: queuedMessageId,
+      orgId,
+      conversationId,
+      position: 1,
+      status: "queued",
+      clientMutationId: "stale-generation-follow-up",
+      expectedGenerationId: generationId,
+      payload: { body: "Run this after recovery" },
+    });
+
+    const snapshot = await chatSvc.getQueueSnapshot(conversationId, null);
+
+    expect(snapshot.activeGenerationId).toBe(generationId);
+    expect(snapshot.items).toHaveLength(1);
+    expect(snapshot.items[0]?.id).toBe(queuedMessageId);
+    expect(snapshot.items[0]?.payload.body).toBe("Run this after recovery");
+
+    const [generation] = await db.select().from(chatGenerations).where(eq(chatGenerations.id, generationId));
+    expect(generation).toMatchObject({
+      status: "active",
+      terminalReason: null,
+    });
+    expect(generation?.completedAt).toBeNull();
+
+    const [message] = await db.select().from(chatMessages).where(eq(chatMessages.conversationId, conversationId));
+    expect(message).toMatchObject({
+      status: "streaming",
+      body: "",
+    });
+  });
+
+  it("does not overwrite a stopped chat generation with a later terminal status", async () => {
+    const orgId = randomUUID();
+    const conversationId = randomUUID();
+    const generationId = randomUUID();
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Terminal Race Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Terminal Race Org"),
+      issuePrefix: `R${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(chatConversations).values({
+      id: conversationId,
+      orgId,
+      title: "Terminal race chat",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+    });
+    await db.insert(chatGenerations).values({
+      id: generationId,
+      orgId,
+      conversationId,
+      status: "active",
+    });
+
+    const stopped = await chatSvc.markGenerationTerminal(generationId, "stopped");
+    const completed = await chatSvc.markGenerationTerminal(generationId, "completed");
+
+    expect(stopped).toMatchObject({
+      id: generationId,
+      status: "stopped",
+      terminalReason: "stopped",
+    });
+    expect(completed).toBeNull();
+
+    const [generation] = await db.select().from(chatGenerations).where(eq(chatGenerations.id, generationId));
+    expect(generation).toMatchObject({
+      status: "stopped",
+      terminalReason: "stopped",
+    });
   });
 
   it("paginates Messenger thread summaries with stable cursors", async () => {
@@ -257,6 +377,80 @@ describe("messengerService and issue follows", () => {
     });
     expect(firstPage.items.map((item) => item.threadKey)).toContain(`chat:${conversationIds[44]}`);
     expect(secondPage.items.map((item) => item.threadKey)).not.toContain(`chat:${conversationIds[44]}`);
+  });
+
+  it("marks Feishu-bound chats in Messenger thread summary metadata", async () => {
+    const orgId = randomUUID();
+    const agentId = randomUUID();
+    const conversationId = randomUUID();
+    const integrationId = randomUUID();
+    const secretId = randomUUID();
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Feishu Source Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Feishu Source Org"),
+      issuePrefix: `F${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      orgId,
+      name: "Feishu Agent",
+      role: "engineer",
+      status: "active",
+      agentRuntimeType: "codex_local",
+      agentRuntimeConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(organizationSecrets).values({
+      id: secretId,
+      orgId,
+      name: "Feishu app credentials",
+      provider: "local_encrypted",
+    });
+    await db.insert(agentIntegrations).values({
+      id: integrationId,
+      orgId,
+      agentId,
+      provider: "feishu",
+      status: "active",
+      transport: "long_connection",
+      providerRegion: "feishu_cn",
+      appCredentialSecretId: secretId,
+      externalAppId: "cli_a_feishu_app",
+      externalBotOpenId: "ou_bot",
+    });
+    await db.insert(chatConversations).values({
+      id: conversationId,
+      orgId,
+      title: "Feishu chat oc_ddb65b7a99d57",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+      preferredAgentId: agentId,
+      lastMessageAt: new Date("2026-06-23T08:00:00.000Z"),
+    });
+    await db.insert(agentIntegrationChatBindings).values({
+      orgId,
+      integrationId,
+      conversationId,
+      externalChatId: "oc_ddb65b7a99d57",
+      externalChatType: "p2p",
+    });
+
+    const page = await messengerSvc.listThreadSummaryPage(orgId, "board-user-feishu", { limit: 5 });
+
+    expect(page.items[0]).toMatchObject({
+      threadKey: `chat:${conversationId}`,
+      metadata: {
+        source: "agent_integration",
+        provider: "feishu",
+        integrationId,
+        externalChatId: "oc_ddb65b7a99d57",
+        externalChatType: "p2p",
+      },
+    });
   });
 
   it("hydrates custom group entries outside the current Messenger thread summary page", async () => {
@@ -469,6 +663,54 @@ describe("messengerService and issue follows", () => {
       `chat:${conversationIds[1]}`,
       "issues",
       "approvals",
+    ]);
+  });
+
+  it("lists Messenger thread titles for custom group title generation context", async () => {
+    const orgId = randomUUID();
+    const userId = "board-user-custom-group-title-context";
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Custom Group Title Context Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Custom Group Title Context Org"),
+      issuePrefix: `T${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const conversationId = randomUUID();
+    await db.insert(chatConversations).values({
+      id: conversationId,
+      orgId,
+      title: "Planning chat",
+      summary: "Summary",
+      issueCreationMode: "manual_approval" as const,
+      planMode: false,
+      createdByUserId: userId,
+    });
+
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      orgId,
+      identifier: `${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}-14`,
+      title: "Grouped issue title",
+      description: "Issue title context.",
+      status: "todo",
+      priority: "medium",
+      createdByUserId: userId,
+      updatedAt: new Date("2026-05-04T09:00:00.000Z"),
+    });
+
+    const titles = await messengerSvc.listThreadTitles(orgId, userId, [
+      `chat:${conversationId}`,
+      `issue:${issueId}`,
+      "unknown:missing",
+    ]);
+
+    expect(titles).toEqual([
+      "Planning chat",
+      `${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}-14 · Grouped issue title`,
     ]);
   });
 
@@ -954,6 +1196,131 @@ describe("messengerService and issue follows", () => {
     await expect(messengerSvc.countUnreadIssueThreadEntries(orgId, userId)).resolves.toBe(0);
   });
 
+  it("advances stale split issue read watermarks to the issue's latest activity", async () => {
+    const orgId = randomUUID();
+    const userId = "board-user-stale-split-issue-read";
+    const issueId = randomUUID();
+    const openedAt = new Date("2026-05-03T10:29:00.000Z");
+    const issueUpdatedAt = new Date("2026-05-03T10:30:00.000Z");
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Stale Split Issue Read Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Stale Split Issue Read Org"),
+      issuePrefix: `S${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(issues).values({
+      id: issueId,
+      orgId,
+      title: "Stale split issue read state",
+      status: "todo",
+      priority: "medium",
+      assigneeUserId: userId,
+      identifier: "SPL-STALE-1",
+      createdAt: openedAt,
+      updatedAt: issueUpdatedAt,
+    });
+
+    const state = await messengerSvc.setThreadRead(orgId, userId, `issue:${issueId}`, openedAt);
+    expect(state?.lastReadAt.toISOString()).toBe(issueUpdatedAt.toISOString());
+
+    const afterReadSummaries = await messengerSvc.listThreadSummaries(orgId, userId, { splitIssues: true });
+    const afterReadIssue = afterReadSummaries.find((item) => item.threadKey === `issue:${issueId}`);
+
+    expect(afterReadIssue?.unreadCount).toBe(0);
+    expect(afterReadIssue?.needsAttention).toBe(false);
+    await expect(messengerSvc.countUnreadIssueThreadEntries(orgId, userId)).resolves.toBe(0);
+  });
+
+  it("dismisses all Messenger unread threads for the board user", async () => {
+    const orgId = randomUUID();
+    const userId = "board-user-dismiss-unreads";
+    const otherUserId = "board-user-dismiss-unreads-other";
+    const conversationId = randomUUID();
+    const issueId = randomUUID();
+    const readAt = new Date("2026-05-03T10:00:00.000Z");
+    const chatActivityAt = new Date("2026-05-03T10:05:00.000Z");
+    const issueActivityAt = new Date("2026-05-03T10:10:00.000Z");
+    const approvalActivityAt = new Date("2026-05-03T10:15:00.000Z");
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Dismiss Unreads Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Dismiss Unreads Org"),
+      issuePrefix: `D${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(chatConversations).values({
+      id: conversationId,
+      orgId,
+      title: "Dismiss unread chat",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+      lastMessageAt: chatActivityAt,
+      createdAt: readAt,
+      updatedAt: chatActivityAt,
+    });
+    await db.insert(chatMessages).values({
+      id: randomUUID(),
+      orgId,
+      conversationId,
+      role: "assistant",
+      kind: "message",
+      status: "completed",
+      body: "Unread assistant reply",
+      createdAt: chatActivityAt,
+      updatedAt: chatActivityAt,
+    });
+    await chatSvc.markRead(conversationId, orgId, userId, readAt);
+    await chatSvc.markRead(conversationId, orgId, otherUserId, readAt);
+
+    await db.insert(issues).values({
+      id: issueId,
+      orgId,
+      title: "Dismiss unread issue",
+      status: "todo",
+      priority: "medium",
+      assigneeUserId: userId,
+      identifier: "DISMISS-1",
+      createdAt: issueActivityAt,
+      updatedAt: issueActivityAt,
+    });
+    await db.insert(approvals).values({
+      id: randomUUID(),
+      orgId,
+      type: "chat_issue_creation",
+      requestedByUserId: userId,
+      status: "pending",
+      payload: { proposedIssue: { title: "Dismiss approval unread" } },
+      createdAt: approvalActivityAt,
+      updatedAt: approvalActivityAt,
+    });
+    await messengerSvc.setThreadRead(orgId, userId, "approvals", readAt);
+
+    const before = await messengerSvc.listThreadSummaries(orgId, userId);
+    expect(before.find((item) => item.threadKey === `chat:${conversationId}`)?.unreadCount).toBe(1);
+    expect(before.find((item) => item.threadKey === "issues")?.unreadCount).toBe(1);
+    expect(before.find((item) => item.threadKey === "approvals")?.unreadCount).toBe(1);
+
+    const result = await messengerSvc.dismissUnreadThreads(orgId, userId);
+    expect(result.dismissedThreadKeys.sort()).toEqual([
+      "approvals",
+      `chat:${conversationId}`,
+      "issues",
+    ].sort());
+
+    const after = await messengerSvc.listThreadSummaries(orgId, userId);
+    expect(after.find((item) => item.threadKey === `chat:${conversationId}`)?.unreadCount).toBe(0);
+    expect(after.find((item) => item.threadKey === "issues")?.unreadCount).toBe(0);
+    expect(after.find((item) => item.threadKey === "approvals")?.unreadCount).toBe(0);
+
+    const otherUserAfter = await messengerSvc.listThreadSummaries(orgId, otherUserId);
+    expect(otherUserAfter.find((item) => item.threadKey === `chat:${conversationId}`)?.unreadCount).toBe(1);
+  });
+
   it("allows followed or notified automation execution issues into Messenger while hiding unrelated automation issues", async () => {
     const orgId = randomUUID();
     const userId = "board-user-automation-follow";
@@ -1045,8 +1412,18 @@ describe("messengerService and issue follows", () => {
     await expect(messengerSvc.countUnreadIssueThreadEntries(orgId, userId)).resolves.toBe(2);
     const pinnedState = await messengerSvc.setThreadPinned(orgId, userId, `issue:${followedAutomationIssueId}`, true);
     expect(pinnedState).toEqual({ threadKey: `issue:${followedAutomationIssueId}`, pinned: true });
+    const notifiedReadState = await messengerSvc.setThreadRead(
+      orgId,
+      userId,
+      `issue:${notifiedAutomationIssueId}`,
+      new Date("2026-05-03T12:00:00.000Z"),
+    );
+    expect(notifiedReadState?.lastReadAt.toISOString()).toBe("2026-05-03T12:01:00.000Z");
+    const afterNotifiedRead = await messengerSvc.listThreadSummaries(orgId, userId, { splitIssues: true });
+    const notifiedAfterRead = afterNotifiedRead.find((item) => item.threadKey === `issue:${notifiedAutomationIssueId}`);
+    expect(notifiedAfterRead?.unreadCount).toBe(0);
     const notifiedPinnedState = await messengerSvc.setThreadPinned(orgId, userId, `issue:${notifiedAutomationIssueId}`, true);
-    expect(notifiedPinnedState).toBeNull();
+    expect(notifiedPinnedState).toEqual({ threadKey: `issue:${notifiedAutomationIssueId}`, pinned: true });
     await expect(messengerSvc.setThreadPinned(orgId, userId, `issue:${hiddenAutomationIssueId}`, true)).resolves.toBeNull();
   });
 
@@ -1408,6 +1785,125 @@ describe("messengerService and issue follows", () => {
     expect(afterAgentMessage?.unreadCount).toBe(1);
     expect(afterAgentMessage?.isUnread).toBe(true);
     expect(afterAgentMessage?.needsAttention).toBe(true);
+  });
+
+  it("does not mark Feishu-bound chats unread in Messenger summaries", async () => {
+    const orgId = randomUUID();
+    const conversationId = randomUUID();
+    const agentId = randomUUID();
+    const secretId = randomUUID();
+    const integrationId = randomUUID();
+    const approvalId = randomUUID();
+    const userId = "board-user-feishu-unread";
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Feishu Unread Org",
+      urlKey: deriveOrganizationUrlKey("Feishu Unread Org"),
+      issuePrefix: `F${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      orgId,
+      name: "Feishu Agent",
+      role: "general",
+      status: "idle",
+      agentRuntimeType: "codex_local",
+      agentRuntimeConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(organizationSecrets).values({
+      id: secretId,
+      orgId,
+      name: "Feishu credential",
+      provider: "local_encrypted",
+    });
+    await db.insert(agentIntegrations).values({
+      id: integrationId,
+      orgId,
+      agentId,
+      provider: "feishu",
+      status: "active",
+      transport: "long_connection",
+      providerRegion: "feishu_cn",
+      appCredentialSecretId: secretId,
+      externalAppId: "cli_a_feishu_app_unread",
+    });
+    await db.insert(chatConversations).values({
+      id: conversationId,
+      orgId,
+      title: "hi, what skill do you have?",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+      preferredAgentId: agentId,
+      lastMessageAt: new Date("2026-06-24T07:42:00.000Z"),
+      createdAt: new Date("2026-06-24T07:40:00.000Z"),
+      updatedAt: new Date("2026-06-24T07:42:00.000Z"),
+    });
+    await db.insert(agentIntegrationChatBindings).values({
+      orgId,
+      integrationId,
+      conversationId,
+      externalChatId: "oc_feishu_unread",
+      externalChatType: "p2p",
+    });
+
+    await chatSvc.markRead(conversationId, orgId, userId, new Date("2026-06-24T07:41:00.000Z"));
+    await chatSvc.addMessage(conversationId, {
+      orgId,
+      role: "assistant",
+      kind: "message",
+      status: "completed",
+      body: "I'm the CMO agent.",
+      replyingAgentId: agentId,
+    });
+
+    const summaries = await messengerSvc.listThreadSummaries(orgId, userId);
+    const chatSummary = summaries.find((item) => item.threadKey === `chat:${conversationId}`);
+    const [conversation] = await chatSvc.list(orgId, { status: "active" }, userId);
+
+    expect(chatSummary?.metadata).toMatchObject({
+      source: "agent_integration",
+      provider: "feishu",
+    });
+    expect(chatSummary?.unreadCount).toBe(0);
+    expect(chatSummary?.needsAttention).toBe(false);
+    expect(conversation?.mutability).toBe("external_bound_chat");
+    expect(conversation?.unreadCount).toBe(0);
+    expect(conversation?.isUnread).toBe(false);
+    expect(conversation?.needsAttention).toBe(false);
+
+    await db.insert(approvals).values({
+      id: approvalId,
+      orgId,
+      type: "chat_issue_creation",
+      requestedByUserId: userId,
+      status: "pending",
+      payload: { proposedIssue: { title: "Do not badge Feishu" } },
+      createdAt: new Date("2026-06-24T07:43:00.000Z"),
+      updatedAt: new Date("2026-06-24T07:43:00.000Z"),
+    });
+    await chatSvc.addMessage(conversationId, {
+      orgId,
+      role: "assistant",
+      kind: "issue_proposal",
+      status: "completed",
+      body: "",
+      approvalId,
+      replyingAgentId: agentId,
+    });
+
+    const summariesAfterApproval = await messengerSvc.listThreadSummaries(orgId, userId);
+    const chatSummaryAfterApproval = summariesAfterApproval.find((item) => item.threadKey === `chat:${conversationId}`);
+    const [conversationAfterApproval] = await chatSvc.list(orgId, { status: "active" }, userId);
+
+    expect(chatSummaryAfterApproval?.unreadCount).toBe(0);
+    expect(chatSummaryAfterApproval?.needsAttention).toBe(false);
+    expect(conversationAfterApproval?.unreadCount).toBe(0);
+    expect(conversationAfterApproval?.isUnread).toBe(false);
+    expect(conversationAfterApproval?.needsAttention).toBe(false);
   });
 
   it("hydrates deterministic latest user previews and user message counts", async () => {
@@ -2974,6 +3470,10 @@ describe("messengerService and issue follows", () => {
         invocationSource: "on_demand",
         status: "failed",
         error: "Newer run failed",
+        errorCode: "chat_result_missing_sentinel",
+        resultJson: {
+          userMessage: "The assistant finished without a final Rudder reply. Rudder saved the attempt and transcript; retry when ready.",
+        },
         createdAt: newerActivityAt,
         updatedAt: newerActivityAt,
       },
@@ -2990,10 +3490,13 @@ describe("messengerService and issue follows", () => {
       href: `/agent-runs/${olderRunId}/retry`,
       method: "POST",
     });
+    expect(thread.detail.items[1]?.preview).toBe(
+      "The assistant finished without a final Rudder reply. Rudder saved the attempt and transcript; retry when ready.",
+    );
     expect(thread.summary.unreadCount).toBe(1);
     expect(thread.summary.latestActivityAt?.toISOString()).toBe(newerActivityAt.toISOString());
     expect(failedRunsSummary?.preview).toBe(
-      "The run hit a system-level execution problem. Rudder saved the technical details for diagnostics.",
+      "The assistant finished without a final Rudder reply. Rudder saved the attempt and transcript; retry when ready.",
     );
     expect(failedRunsSummary?.unreadCount).toBe(1);
     expect(failedRunsSummary?.latestActivityAt?.toISOString()).toBe(newerActivityAt.toISOString());
@@ -3354,6 +3857,49 @@ describe("messengerService and issue follows", () => {
     expect(summaries.find((item) => item.threadKey === `chat:${unpinnedConversation.id}`)?.isPinned).toBe(false);
   });
 
+  it("creates new fork family groups with the leaf icon", async () => {
+    const orgId = randomUUID();
+    const userId = "board-user-chat-fork-leaf-icon";
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Chat Fork Leaf Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Chat Fork Leaf Org"),
+      issuePrefix: `L${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    const source = await chatSvc.create(orgId, {
+      title: "Leaf fork topic",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+      createdByUserId: userId,
+    });
+    const answer = await chatSvc.addMessage(source.id, {
+      orgId,
+      role: "assistant",
+      kind: "message",
+      body: "Branch here",
+    });
+
+    const child = await chatSvc.forkConversation({
+      sourceConversationId: source.id,
+      orgId,
+      userId,
+      sourceMessageId: answer.id,
+      title: null,
+      createdByUserId: userId,
+    });
+
+    const groups = await messengerSvc.listCustomGroups(orgId, userId);
+    expect(groups.groups).toHaveLength(1);
+    expect(groups.groups[0]?.name).toBe("Leaf fork topic");
+    expect(groups.groups[0]?.icon).toBe(MESSENGER_FORK_GROUP_DEFAULT_ICON);
+    expect(groups.groups[0]?.entries.map((entry) => entry.threadKey)).toEqual([
+      `chat:${source.id}`,
+      `chat:${child.id}`,
+    ]);
+  });
+
   it("forks a chat from a middle message and keeps the fork family in one custom group", async () => {
     const orgId = randomUUID();
     const userId = "board-user-chat-fork";
@@ -3372,6 +3918,14 @@ describe("messengerService and issue follows", () => {
       name: "Forked context project",
       status: "planned",
     });
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      orgId,
+      name: "Autumn",
+      role: "operator_assistant",
+      status: "idle",
+    });
 
     const source = await chatSvc.create(orgId, {
       title: "Original fork topic",
@@ -3381,17 +3935,18 @@ describe("messengerService and issue follows", () => {
       createdByUserId: userId,
       contextLinks: [{ entityType: "project", entityId: projectId }],
     });
-    const first = await chatSvc.addMessage(source.id, {
+    await chatSvc.addMessage(source.id, {
       orgId,
       role: "user",
       kind: "message",
       body: "First question",
     });
-    await chatSvc.addMessage(source.id, {
+    const firstAnswer = await chatSvc.addMessage(source.id, {
       orgId,
       role: "assistant",
       kind: "message",
       body: "First answer",
+      replyingAgentId: agentId,
     });
     await chatSvc.addMessage(source.id, {
       orgId,
@@ -3400,7 +3955,7 @@ describe("messengerService and issue follows", () => {
       body: "Later source-only turn",
     });
 
-    const manualGroup = await messengerSvc.createCustomGroup(orgId, userId, "Manual research group");
+    const manualGroup = await messengerSvc.createCustomGroup(orgId, userId, "Manual research group", "rocket::teal");
     await db.insert(messengerCustomGroupEntries).values({
       id: randomUUID(),
       orgId,
@@ -3414,7 +3969,7 @@ describe("messengerService and issue follows", () => {
       sourceConversationId: source.id,
       orgId,
       userId,
-      sourceMessageId: first.id,
+      sourceMessageId: firstAnswer.id,
       title: "Alternative angle",
       createdByUserId: userId,
     });
@@ -3423,16 +3978,27 @@ describe("messengerService and issue follows", () => {
     expect(child).toMatchObject({
       title: "Alternative angle",
       forkedFromConversationId: source.id,
-      forkedFromMessageId: first.id,
+      forkedFromMessageId: firstAnswer.id,
       forkRootConversationId: source.id,
       planMode: true,
     });
-    expect(child.lastMessageAt?.getTime()).toBeGreaterThan(first.createdAt.getTime());
+    expect(child.lastMessageAt?.getTime()).toBeGreaterThan(firstAnswer.createdAt.getTime());
     expect(child.contextLinks.map((link) => [link.entityType, link.entityId])).toEqual([["project", projectId]]);
     expect(childMessages.map((message) => message.body)).toEqual([
       "First question",
+      "First answer",
       expect.stringContaining("Forked from"),
     ]);
+    expect(childMessages[2]?.body).toContain("at message.");
+    expect(childMessages[2]?.body).not.toContain(firstAnswer.id);
+    expect(childMessages[2]?.structuredPayload).toMatchObject({
+      eventType: "chat_fork",
+      sourceConversationId: source.id,
+      sourceConversationTitle: "Original fork topic",
+      sourceMessageId: firstAnswer.id,
+      forkRootConversationId: source.id,
+    });
+    expect(childMessages[1]?.replyingAgentId).toBe(agentId);
     expect(childMessages.map((message) => message.body).join("\n")).not.toContain("Later source-only turn");
 
     const grandchild = await chatSvc.forkConversation({
@@ -3447,6 +4013,7 @@ describe("messengerService and issue follows", () => {
     const groups = await messengerSvc.listCustomGroups(orgId, userId);
     expect(groups.groups).toHaveLength(1);
     expect(groups.groups[0]?.name).toBe("Manual research group");
+    expect(groups.groups[0]?.icon).toBe("rocket::teal");
     expect(groups.groups[0]?.entries.map((entry) => entry.threadKey)).toEqual([
       `chat:${source.id}`,
       `chat:${child.id}`,
@@ -3456,6 +4023,158 @@ describe("messengerService and issue follows", () => {
     const summaries = await messengerSvc.listThreadSummaries(orgId, userId, { limit: 10, splitIssues: true });
     expect(summaries[0]?.threadKey).toBe(`chat:${grandchild.id}`);
     expect(summaries[1]?.threadKey).toBe(`chat:${child.id}`);
+  });
+
+  it("rejects message-level forks from user messages", async () => {
+    const orgId = randomUUID();
+    const userId = "board-user-chat-fork-user-message";
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Chat Fork User Message Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Chat Fork User Message Org"),
+      issuePrefix: `U${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const source = await chatSvc.create(orgId, {
+      title: "User message fork guard",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+      createdByUserId: userId,
+    });
+    const userMessage = await chatSvc.addMessage(source.id, {
+      orgId,
+      role: "user",
+      kind: "message",
+      body: "Do not fork from this user prompt",
+    });
+
+    await expect(chatSvc.forkConversation({
+      sourceConversationId: source.id,
+      orgId,
+      userId,
+      sourceMessageId: userMessage.id,
+      createdByUserId: userId,
+    })).rejects.toMatchObject({
+      status: 422,
+      message: "Fork source message must be an assistant response",
+    });
+  });
+
+  it("rejects message-level forks from non-message assistant records", async () => {
+    const orgId = randomUUID();
+    const userId = "board-user-chat-fork-assistant-record";
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Chat Fork Assistant Record Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Chat Fork Assistant Record Org"),
+      issuePrefix: `A${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const source = await chatSvc.create(orgId, {
+      title: "Assistant record fork guard",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+      createdByUserId: userId,
+    });
+    const askUserRecord = await chatSvc.addMessage(source.id, {
+      orgId,
+      role: "assistant",
+      kind: "ask_user",
+      body: "Need operator input",
+    });
+
+    await expect(chatSvc.forkConversation({
+      sourceConversationId: source.id,
+      orgId,
+      userId,
+      sourceMessageId: askUserRecord.id,
+      createdByUserId: userId,
+    })).rejects.toMatchObject({
+      status: 422,
+      message: "Fork source message must be an assistant response",
+    });
+  });
+
+  it("does not copy later source messages when their IDs sort before the fork point", async () => {
+    const orgId = randomUUID();
+    const userId = "board-user-chat-fork-order";
+
+    await db.insert(organizations).values({
+      id: orgId,
+      name: "Messenger Chat Fork Ordering Org",
+      urlKey: deriveOrganizationUrlKey("Messenger Chat Fork Ordering Org"),
+      issuePrefix: `O${orgId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const source = await chatSvc.create(orgId, {
+      title: "Fork ordering guard",
+      issueCreationMode: "manual_approval",
+      planMode: false,
+      createdByUserId: userId,
+    });
+    const beforeAt = new Date("2026-06-23T01:00:00.000Z");
+    const forkAt = new Date("2026-06-23T01:00:01.000Z");
+    const laterAt = forkAt;
+    const forkMessageId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const laterMessageId = "00000000-0000-4000-8000-000000000001";
+
+    await db.insert(chatMessages).values([
+      {
+        orgId,
+        conversationId: source.id,
+        role: "user",
+        kind: "message",
+        status: "completed",
+        body: "Earlier setup",
+        createdAt: beforeAt,
+        updatedAt: beforeAt,
+      },
+      {
+        id: forkMessageId,
+        orgId,
+        conversationId: source.id,
+        role: "assistant",
+        kind: "message",
+        status: "completed",
+        body: "Fork point answer",
+        createdAt: forkAt,
+        updatedAt: forkAt,
+      },
+      {
+        id: laterMessageId,
+        orgId,
+        conversationId: source.id,
+        role: "user",
+        kind: "message",
+        status: "completed",
+        body: "Later turn with lexically earlier id",
+        createdAt: laterAt,
+        updatedAt: laterAt,
+      },
+    ]);
+
+    const child = await chatSvc.forkConversation({
+      sourceConversationId: source.id,
+      orgId,
+      userId,
+      sourceMessageId: forkMessageId,
+      createdByUserId: userId,
+    });
+
+    const childMessages = await chatSvc.listMessages(child.id, { includeTranscript: false });
+    expect(childMessages.map((message) => message.body)).toEqual([
+      "Earlier setup",
+      "Fork point answer",
+      expect.stringContaining("Forked from"),
+    ]);
+    expect(childMessages[2]?.body).toContain("at message.");
+    expect(childMessages[2]?.body).not.toContain(forkMessageId);
+    expect(childMessages.map((message) => message.body).join("\n")).not.toContain("Later turn with lexically earlier id");
   });
 
   it("persists Messenger synthetic thread read state", async () => {

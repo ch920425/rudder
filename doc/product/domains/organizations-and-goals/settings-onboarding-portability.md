@@ -6,8 +6,12 @@ coverage: detailed
 contract_ids:
   - ORG.SETTINGS.001
   - ORG.ONBOARDING.001
+  - ORG.DESKTOP.RELEASE.NOTES.001
   - ORG.PORTABILITY.001
 related_code:
+  - desktop/src/main.ts
+  - desktop/src/post-update-reload.ts
+  - desktop/src/release-notes.ts
   - packages/db/src/schema/instance_settings.ts
   - packages/db/src/schema/operator_profiles.ts
   - packages/db/src/schema/organization_intelligence_profiles.ts
@@ -19,19 +23,42 @@ related_code:
   - server/src/services/knowledge-portability/organization-portability.export.ts
   - server/src/services/knowledge-portability/organization-portability.import.ts
   - server/src/services/export-jobs.ts
+  - ui/index.html
+  - ui/src/App.tsx
+  - ui/src/lib/organization-routes.ts
+  - ui/src/lib/organization-page-memory.ts
+  - ui/src/hooks/useOrganizationPageMemory.ts
+  - ui/src/components/Layout.tsx
+  - ui/src/components/MobileBottomNav.tsx
+  - ui/src/components/OnboardingWizard.tsx
+  - ui/src/context/ThemeContext.tsx
+  - ui/src/pages/InstanceAppearanceSettings.tsx
+  - ui/src/pages/InstanceGeneralSettings.tsx
   - ui/src/pages/InstanceSettings.tsx
   - ui/src/pages/OrganizationSettings.tsx
   - ui/src/pages/OrganizationExport.tsx
   - ui/src/pages/OrganizationImport.tsx
   - ui/src/pages/InviteLanding.tsx
+  - ui/src/pages/NotFound.tsx
+  - ui/src/components/DesktopReleaseNotesDialog.tsx
 related_tests:
+  - desktop/src/release-notes.test.ts
+  - desktop/src/post-update-reload.test.ts
   - server/src/__tests__/instance-settings-service.test.ts
   - server/src/__tests__/instance-settings-routes.test.ts
   - server/src/__tests__/operator-profile-service.test.ts
   - server/src/__tests__/organization-intelligence-profiles.test.ts
   - server/src/__tests__/organization-intelligence-profiles-routes.test.ts
   - server/src/__tests__/export-jobs.test.ts
+  - ui/src/components/OnboardingWizard.runtime-config.test.tsx
+  - ui/src/context/ThemeContext.test.tsx
+  - ui/src/hooks/useOrganizationPageMemory.test.ts
+  - ui/src/lib/organization-routes.test.ts
+  - ui/src/pages/InstanceAppearanceSettings.test.tsx
+  - ui/src/pages/InstanceGeneralSettings.test.tsx
+  - ui/src/components/DesktopReleaseNotesDialog.test.tsx
   - tests/e2e/onboarding.spec.ts
+  - tests/e2e/settings-appearance.spec.ts
   - tests/e2e/settings-sidebar.spec.ts
   - tests/e2e/organization-export-build-job.spec.ts
   - tests/e2e/profile-context-import.spec.ts
@@ -54,21 +81,44 @@ Product model:
 - Instance settings are deployment/local-shell scoped.
 - Operator profile settings are user-scoped.
 - Organization settings and intelligence profiles are organization-scoped.
+- Appearance settings are presentation-only local shell/browser preferences.
+  They do not mutate organization records, agent behavior, runtime behavior, or
+  shared operator profile state.
 - Settings surfaces may be route-backed overlays, but persistence belongs to the
-  corresponding service/table.
+  corresponding service/table unless the setting is explicitly presentation-only
+  local UI state.
+- Appearance exposes four independent controls:
+  - color mode: `light`, `system`, `dark`
+  - design style: `default`, `mira`, `luma`
+  - base color: `neutral`, `stone`, `zinc`, `mauve`, `olive`, `mist`, `taupe`
+  - theme color: `neutral`, `amber`, `blue`, `cyan`, `emerald`, `fuchsia`,
+    `green`, `indigo`, `lime`, `orange`, `pink`
 
 Flow:
 
 1. Operator opens Settings from shell or organization routes.
 2. UI loads current instance/operator/org configuration.
-3. Save mutates the owning settings service and invalidates relevant UI caches.
-4. Affected workflows read settings through their own domain service.
+3. Service-backed pages save through the owning settings service and invalidate
+   relevant UI caches.
+4. Appearance choices apply immediately by setting root DOM attributes and the
+   resolved browser theme color, then persist to local storage so the next app
+   boot can apply the same presentation before React finishes loading.
+5. Affected workflows read settings through their own domain service; workflow
+   behavior must not depend on presentation-only appearance values.
 
 Invariants:
 
 - Settings must not silently cross organization or user boundaries.
 - Route-backed settings overlays must preserve the previous work surface when
   the shell uses contextual settings.
+- Appearance state must remain reversible and local: selecting a color mode,
+  design style, base color, or theme color must not change any durable work
+  object, organization setting, runtime config, agent instruction, or review
+  outcome.
+- Stored appearance values outside the supported option sets must fall back to
+  the default presentation instead of leaving the app in an undefined style.
+- The app shell must apply persisted appearance values early enough to avoid a
+  first-paint mismatch between the saved local preference and the hydrated UI.
 
 Evidence:
 
@@ -76,6 +126,13 @@ Evidence:
   `server/src/__tests__/instance-settings-routes.test.ts`, and
   `server/src/__tests__/operator-profile-service.test.ts` cover settings
   persistence and profile behavior.
+- `ui/src/context/ThemeContext.test.tsx` covers supported appearance values,
+  DOM attributes, local storage persistence, and Desktop shell appearance
+  bridging.
+- `ui/src/pages/InstanceAppearanceSettings.test.tsx` covers the visible
+  Appearance settings choices.
+- `tests/e2e/settings-appearance.spec.ts` covers the user-visible Appearance
+  workflow, including persistence for expanded base and theme color options.
 - `tests/e2e/settings-sidebar.spec.ts` covers visible settings navigation.
 - Known gap: each new settings subpage should add focused coverage when it
   changes a user-visible workflow.
@@ -92,6 +149,25 @@ Product model:
 
 - Onboarding can create or select organization, seed starter context, expose
   invite/onboarding instructions, and guide runtime configuration.
+- When onboarding creates a new organization and then creates that new
+  organization's first agent with the Codex local runtime in the same onboarding
+  flow, Rudder must derive the organization's Fast and Smart intelligence
+  profiles from that Codex runtime, test each profile's runtime chain, and
+  automatically enable only the profiles whose tests pass.
+- Getting Started onboarding seed creates starter project/issues and mirrors
+  those issue threads into the operator's Messenger directory as a grouped,
+  already-read starter set.
+- Messenger is the organization home and default landing surface for root app
+  startup, first organization entry, and newly created onboarding organizations.
+  Dashboard remains an explicit observability page, not the organization home.
+- The full tutorial seed creates a `Getting Started` project with one welcome
+  issue and eleven numbered tutorial issues. The experienced-user seed may
+  create only the welcome issue.
+- Seeded tutorial issues carry grouped status/priority intent: the welcome issue
+  starts done, core-loop issues start todo, and later recommended/advanced
+  issues start backlog.
+- Seeded issue descriptions may include next-issue links and chat CTA links that
+  prefill a prompt, selected project, and first available agent.
 - Invite landing surfaces can show onboarding skill/text instruction links for
   external agents.
 
@@ -100,22 +176,125 @@ Flow:
 1. Fresh user or invited actor enters onboarding/invite route.
 2. Server exposes safe onboarding metadata and required setup state.
 3. UI guides organization/agent/runtime setup.
-4. User lands in the organization work surface with starter work or clear next
-   action.
+4. When the selected local runtime requires a runtime environment check,
+   onboarding tests that agent runtime before creating the first agent.
+5. If the first agent is Codex local, server derives Fast and Smart
+   organization intelligence profiles from the tested Codex runtime config,
+   runs the same runtime-chain environment checks used by manual profile
+   enablement, persists passing profiles as `configured` with verification
+   evidence, and leaves failing profiles disabled/invalid with visible error
+   state instead of silently enabling them.
+6. Server seeds starter work when needed, including the `Getting Started`
+   project, tutorial issues, next-step links, chat CTA links, Messenger grouping,
+   and read-state markers required for the starter set.
+7. User lands in the organization's Messenger home with starter work or clear
+   next action.
 
 Invariants:
 
 - Onboarding should end in a real Rudder work surface, not a detached marketing
   page.
+- Codex-created organization intelligence profiles must not be marked
+  configured unless their runtime-chain environment test passes.
+- A failed Fast or Smart intelligence-profile test must not block organization
+  or agent creation; it must leave an inspectable non-configured profile state
+  so the operator can repair credentials/model/runtime setup and enable it
+  later.
+- Automatic Fast/Smart enablement is limited to the new-organization onboarding
+  flow's first Codex local agent. Existing organizations, later agents, and
+  non-Codex runtimes may still create disabled derived profile drafts for manual
+  configuration when the relevant service path requests defaults.
+- Onboarding for a newly created organization must resolve to
+  `/{issuePrefix}/messenger`.
+- Root app startup and organization-index entry must resolve to the selected or
+  first available organization's Messenger route.
+- "Home", "workspace", and "back to workspace" fallbacks should use the
+  organization home route, currently `/messenger`, rather than Dashboard.
+- Dashboard must remain route-accessible as an explicit analysis/observability
+  surface, but it must not be treated as the default landing or home surface.
+- Seeded Getting Started issues are starter content, not new operator
+  attention. They should appear under a `Getting Started` Messenger custom
+  group for the operator and should not create unread Messenger or sidebar
+  badge debt at first landing.
+- Getting Started issue links must stay organization-route-aware so next-step
+  links and chat CTAs open inside the newly created organization, not a global
+  or stale organization route.
+- Onboarding seed must be idempotent for an existing active `Getting Started`
+  project: repeated seed calls reuse matching starter issues instead of creating
+  duplicates.
 - Auth/deployment mode constraints remain respected.
 
 Evidence:
 
-- `tests/e2e/onboarding.spec.ts` covers the onboarding UI path.
+- `tests/e2e/onboarding.spec.ts` covers the onboarding UI path, including
+  post-onboarding Messenger landing and root startup redirect to Messenger.
+- `tests/e2e/onboarding.spec.ts` covers Getting Started project creation,
+  tutorial issue grouping/statuses, next-issue links, chat CTA prefill with
+  project/agent context, Messenger custom group membership, and cleared unread
+  sidebar state for seeded starter issues.
+- `ui/src/lib/organization-routes.test.ts`,
+  `ui/src/hooks/useOrganizationPageMemory.test.ts`,
+  `ui/src/components/OnboardingWizard.runtime-config.test.tsx`, and
+  `ui/src/pages/InstanceGeneralSettings.test.tsx` cover organization home route,
+  page-memory fallback, onboarding completion, and settings return behavior.
+- `server/src/__tests__/organization-intelligence-profiles.test.ts` covers
+  derived Codex Fast/Smart defaults and automatic configured/invalid outcomes
+  based on runtime-chain test results.
+- `server/src/__tests__/organization-intelligence-profiles-routes.test.ts`
+  covers the same runtime-chain gate used when an operator manually enables an
+  organization intelligence profile.
 - `server/src/__tests__/invite-onboarding-text.test.ts` covers invite/onboarding
   instruction text behavior.
 - Known gap: release-smoke onboarding evidence still belongs to release/Desktop
   validation, not this product contract alone.
+
+## ORG.DESKTOP.RELEASE.NOTES.001
+
+Why:
+
+- Desktop release notes should make installed updates legible without adding
+  friction to a fresh user's first work-loop path.
+- A new user should not see a "what changed" dialog before they have any prior
+  version context.
+
+Product model:
+
+- Desktop keeps release-note display state in the Electron `userData` profile.
+- The state records the current app version as a baseline for fresh installs and
+  the last version whose notes were acknowledged.
+- The Desktop post-update restart marker is the signal that a launch follows an
+  in-app update, even when no previous release-note display state exists.
+
+Flow:
+
+1. On Desktop startup, the renderer asks the Desktop shell for release notes.
+2. If no release-note state exists and the launch is not tied to a consumed
+   post-update marker, Desktop records the current version baseline and returns
+   no notes.
+3. If the launch follows an in-app update and release notes exist for the target
+   version, Desktop returns those notes for a one-time dialog.
+4. If prior state records an older known version and the current version has not
+   been acknowledged, Desktop returns release notes for the current version.
+5. Closing the dialog records the current version as both known and shown.
+
+Invariants:
+
+- Fresh installs must not show the release-notes dialog on first launch.
+- The first launch after an app update should show release notes at most once
+  for the installed version.
+- Old state files that only contain `lastShownVersion` remain valid for upgrade
+  detection.
+- Missing or unavailable release-note markdown must not block app use.
+
+Evidence:
+
+- `desktop/src/release-notes.test.ts` covers fresh-install baseline behavior,
+  post-update launch behavior, update detection, and legacy state
+  compatibility.
+- `ui/src/components/DesktopReleaseNotesDialog.test.tsx` covers the visible
+  dialog and acknowledgement path.
+- `desktop/src/post-update-reload.test.ts` covers the update marker consumed on
+  post-update restart.
 
 ## ORG.PORTABILITY.001
 

@@ -174,9 +174,11 @@ New plan docs should start with the standard YAML frontmatter described in `doc/
 
 `doc/product/` is the current product-behavior contract. Agents may read it at any time, but must not semantically edit `doc/product/**` unless the current user explicitly authorizes that edit or has approved a proposal/plan that includes the product doc delta.
 
+Do not infer `doc/product/**` edit permission from implementation approval. User phrases such as "start", "proceed", "implement it", "fix it", "optimize it", "ship it", "add tests", "sync contracts", or similar task approval do not authorize guarded Product Logic Registry edits by themselves. Approval must explicitly mention updating `doc/product/**`, updating the Product Logic Contract/Registry, or approving a concrete product-doc delta.
+
 When changing product logic, state the affected contract IDs before implementation when practical, keep code/tests aligned with those contracts, and run `pnpm product-logic:check` before hand-off. If a behavior change needs a product doc update but the agent lacks authorization, stop with a proposed product logic delta instead of silently editing the registry or claiming the change is complete.
 
-After finishing a workflow or product-behavior change, proactively ask whether the completed iteration should be written back into `doc/product/**` as a Product Logic Contract update. This question does not grant edit permission by itself; only update the registry after the user explicitly approves the product doc delta.
+After finishing a feature, workflow, or product-behavior change, proactively remind the user that the implemented logic can be synchronized back into `doc/product/**` and ask whether they want the agent to add that Product Logic Contract update. This reminder must be explicit in the hand-off. The question does not grant edit permission by itself; only update the registry after the user explicitly approves the product doc delta.
 
 1. Require end-to-end coverage for feature work.
 
@@ -259,7 +261,7 @@ When adding endpoints:
 - Surface failures clearly; do not silently ignore API errors
 - Follow `doc/engineering/DESIGN.md` for visible UI defaults, especially density, hierarchy, dialog structure, copy style, and progressive disclosure
 - For desktop-shell UI changes, preserve the `Desktop Shell` contract and review checklist in `doc/engineering/DESIGN.md`; do not revert the shell to raw-wallpaper transparency or push glass treatment into the work cards.
-- For visible UI changes, verify the rendered result before hand-off using a browser, screenshot, or equivalent visual inspection. Prefer `@browser-use` when that verification uses a browser. Do not rely on code review, typecheck, or tests alone for layout-sensitive changes.
+- For visible UI changes, verify the rendered result before hand-off using a browser, screenshot, or equivalent visual inspection. Do not rely on code review, typecheck, or tests alone for layout-sensitive changes.
 - If a change affects user-visible functionality, include the relevant final screenshots in the hand-off response so the reviewer can see the shipped result, not just read about it.
 
 ## 10. Definition of Done

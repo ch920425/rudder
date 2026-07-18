@@ -1,14 +1,6 @@
 ---
 name: mock-data-maintainer
-description: |
-  Create realistic, coherent mock/demo/seed data for Rudder development,
-  local testing, local screenshots, product demos, and user-scenario
-  explanation. Use this whenever the user asks for mock data, demo data,
-  seed data, fake-but-realistic records, test fixtures, screenshot data,
-  synthetic app states, CSV/JSON/SQL/TypeScript seed outputs, or data that
-  helps users understand a workflow. For Rudder landing screenshots and demo
-  orgs, reuse this skill's landing demo org dataset and coordinate with
-  landing-proof-shots-maintainer for capture.
+description: "Use when creating realistic Rudder mock, demo, seed, fixture, screenshot, test, CSV, JSON, SQL, TypeScript, or scenario data for local development, demos, screenshots, product explanations, and workflow validation."
 ---
 
 # Mock Data Maintainer

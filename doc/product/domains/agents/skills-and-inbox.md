@@ -15,6 +15,9 @@ related_code:
   - packages/agent-runtime-utils/src/server-utils.prompts.ts
   - ui/src/pages/AgentDetail.skills.tsx
 related_tests:
+  - server/src/__tests__/organization-skills-reference.test.ts
+  - server/src/__tests__/organization-skills-prune.test.ts
+  - desktop/scripts/smoke.mjs
   - server/src/__tests__/agent-skill-contract.test.ts
   - server/src/__tests__/heartbeat-skill-analytics.test.ts
   - server/src/__tests__/agent-inbox-reviewer.test.ts
@@ -30,6 +33,8 @@ Why:
 
 - Skills are reusable operating procedures. Installing or discovering a skill is
   different from enabling it for a specific agent/runtime invocation.
+- Global/user and adapter-native skill sources may be discovered so the Agent
+  Skills page can show candidates, but discovery is not runtime enablement.
 - Bundled Rudder skills define core control-plane operations and must remain
   available even when optional skills are disabled.
 
@@ -37,22 +42,50 @@ Product model:
 
 - Skill sources include bundled skills, organization skill library, agent home,
   global/user skill roots, and adapter-native skill directories when supported.
+- The current always-enabled bundled Rudder baseline is `para-memory-files`,
+  `rudder`, `rudder-create-agent`, `rudder-create-plugin`, and
+  `skill-creator`. Other repo-owned skill packages, including
+  `conversation-to-skill` and `skill-optimizer`, are not part of the default
+  Rudder-resolved set unless they are introduced through a non-bundled
+  selection path.
 - Skill state distinguishes discovered, installed, desired, enabled,
   materialized, native, prompt-injected, and unavailable entries.
 - Desired skills are scoped by organization, agent, runtime type, and runtime
   capability.
+- Runtime-loaded skill selection is owned by Rudder. The adapter transports or
+  materializes the Rudder-resolved enabled/always-enabled set for the exact
+  invocation; it does not choose additional skills from provider-native,
+  operator-home, project, global, or adapter-home defaults.
+- Provider-native built-in capabilities that the provider CLI always exposes
+  are not Rudder-enabled skills. If they cannot be disabled by provider config,
+  Rudder keeps them out of desired/materialized/loaded skill metadata and
+  instructs the agent to answer Rudder skill questions from the
+  Rudder-resolved set only.
 
 Flow:
 
 1. Organization skill library is seeded and scanned.
 2. Agent skill snapshot is built from all supported sources.
 3. Desired selection is validated against available/always-enabled entries.
-4. Runtime skill sync/materialization prepares the runtime-side skill surface.
+4. Runtime skill sync/materialization prepares the runtime-side skill surface
+   from the Rudder-resolved desired/always-enabled set only.
 5. Instruction loading exposes desired/realized skill facts to the adapter.
 
 Invariants:
 
 - Bundled Rudder skills are not disabled by normal optional-skill toggles.
+- Repo-owned skill packages outside the canonical bundled baseline must not be
+  seeded as locked-on organization skills, counted as required bundled skills,
+  or auto-loaded into runtime skill metadata merely because their source files
+  remain in the repository.
+- A discovered skill is absent from runtime prompt text, provider-visible skill
+  directories, provider-native config, and loaded-skill metadata until Rudder
+  resolves it as enabled or always-enabled for that invocation.
+- Adapters must prune, disable, isolate, or ignore stale Rudder-managed and
+  provider-native skill entries that are not in the current selected set.
+- Agent-facing skill status must separate Rudder-enabled skills from
+  provider-native built-ins. Runtime prompts must not let provider-native
+  built-ins appear as this agent's Rudder-loaded skills.
 - Skill UI copy must not imply that a discovered skill was used in a run.
 
 Evidence:

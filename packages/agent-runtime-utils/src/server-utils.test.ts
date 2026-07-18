@@ -193,7 +193,7 @@ describe("selectPromptTemplate", () => {
     expect(rendered).not.toContain("Current Issue Context");
   });
 
-  it("renders a passive issue follow-up prompt when close-out governance wakes the agent", () => {
+  it("renders a passive issue follow-up prompt when issue follow-up wakes the agent", () => {
     const context = {
       wakeReason: "issue_passive_followup",
       issue: {
@@ -362,8 +362,12 @@ describe("loadAgentInstructionsPrefix", () => {
     expect(loaded.prefix).toContain("installed but not enabled");
     expect(loaded.prefix).toContain("library:projects/<project-key>/");
     expect(loaded.prefix).toContain("$RUDDER_PROJECT_LIBRARY_ROOT");
+    expect(loaded.prefix).toContain("library:artifacts/YYYY-MM-DD/<conversation-title>/");
+    expect(loaded.prefix).toContain("$RUDDER_ORG_WORKSPACE_ROOT/artifacts/YYYY-MM-DD/<conversation-title>/");
+    expect(loaded.prefix).toContain("Do not choose an existing project, such as Getting Started");
     expect(loaded.prefix).toContain("always include a user-visible Markdown link");
     expect(loaded.prefix).toContain('rudder library file ref "$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>" --json');
+    expect(loaded.prefix).toContain('rudder library file ref "artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>" --json');
     expect(loaded.prefix).not.toContain("library-file://file?p=<url-encoded-relative-path>&t=<url-encoded-title>");
     expect(loaded.prefix).toContain("## Rudder Renderable Links");
     expect(loaded.prefix).toContain("prefer Rudder's renderable Markdown link syntax over plain IDs");
@@ -411,7 +415,7 @@ describe("loadAgentInstructionsPrefix", () => {
 
     expect(loaded.prefix).toContain("# Rudder Agent Operating Contract");
     expect(loaded.prefix).toContain(RUDDER_AGENT_HEARTBEAT_INSTRUCTION);
-    expect(loaded.prefix).toContain("platform-owned timed-wakeup pipeline");
+    expect(loaded.prefix).toContain("platform-owned heartbeat/self-check pipeline");
     expect(loaded.commandNotes).toEqual([
       "Loaded Rudder agent operating contract from runtime code",
       "Loaded Rudder heartbeat instructions from runtime code",
@@ -424,11 +428,13 @@ describe("loadAgentInstructionsPrefix", () => {
 
   it("does not request runtime heartbeat instructions for comment-triggered issue wakes", () => {
     expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "heartbeat" })).toBe(true);
-    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "heartbeat", wakeReason: "issue_assigned" })).toBe(true);
+    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "issue", wakeReason: "issue_assigned" })).toBe(false);
+    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "review", wakeReason: "issue_review_requested" })).toBe(false);
+    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "automation" })).toBe(false);
     expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "chat" })).toBe(false);
-    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "heartbeat", wakeReason: "issue_commented" })).toBe(false);
-    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "heartbeat", wakeReason: "issue_comment_mentioned" })).toBe(false);
-    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "heartbeat", wakeReason: "issue_reopened_via_comment" })).toBe(false);
+    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "issue", wakeReason: "issue_commented" })).toBe(false);
+    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "issue", wakeReason: "issue_comment_mentioned" })).toBe(false);
+    expect(shouldIncludeRuntimeHeartbeatInstructions({ rudderScene: "issue", wakeReason: "issue_reopened_via_comment" })).toBe(false);
   });
 
   it("loads the operating contract and entry instructions when no sibling memory file exists", async () => {
@@ -448,7 +454,7 @@ describe("loadAgentInstructionsPrefix", () => {
 
       expect(loaded.prefix).toContain("# Rudder Agent Operating Contract");
       expect(loaded.prefix).toContain("# Agent Instructions");
-      expect(loaded.prefix).toContain("The above instruction files were loaded from $AGENT_HOME/instructions/AGENTS.md.");
+      expect(loaded.prefix).toContain("The above AGENTS.md instruction file was loaded from $AGENT_HOME/instructions.");
       expect(loaded.prefix).toContain("relative file references from $AGENT_HOME/instructions/");
       expect(loaded.prefix).not.toContain("Tacit Memory");
       expect(loaded.commandNotes).toEqual([
@@ -497,7 +503,7 @@ describe("loadAgentInstructionsPrefix", () => {
       expect(loaded.prefix).toContain("# Tacit Memory");
       expect(loaded.prefix).not.toContain("# Heartbeat");
       expect(loaded.prefix.indexOf("# Tacit Memory")).toBeLessThan(loaded.prefix.indexOf("## Current Time"));
-      expect(loaded.prefix).toContain("The above instruction files were loaded from $AGENT_HOME/instructions/AGENTS.md, $AGENT_HOME/instructions/SOUL.md, $AGENT_HOME/instructions/TOOLS.md, and $AGENT_HOME/instructions/MEMORY.md.");
+      expect(loaded.prefix).toContain("The above AGENTS.md, SOUL.md, TOOLS.md, MEMORY.md instruction files were loaded from $AGENT_HOME/instructions.");
       expect(loaded.prefix.match(/Resolve any relative file references from \$AGENT_HOME\/instructions\/\./g)).toHaveLength(1);
       expect(loaded.prefix).toMatch(/## Current Time\n\nInstruction load time: 2026-06-15T23:45:00\.000Z\.[\s\S]*fresher timestamp\.$/);
       expect(loaded.commandNotes).toContain("Loaded agent instructions from $AGENT_HOME/instructions/AGENTS.md");
@@ -535,7 +541,7 @@ describe("loadAgentInstructionsPrefix", () => {
       const loaded = await loadAgentInstructionsPrefix({
         instructionsFilePath: instructionsPath,
         includeHeartbeatInstructions: true,
-        contextSectionsBeforeCurrentTime: ["## Recent Rudder Context\n\n#### today memory/2026-06-21.md\n- Calibrate prompt stack"],
+        contextSectionsBeforeCurrentTime: ["## Recent Rudder Context\n\n#### today memory: 2026-06-21.md\n- Calibrate prompt stack"],
         currentTime: new Date("2026-06-21T05:50:43.024Z"),
         onLog: async () => {},
       });
@@ -563,7 +569,7 @@ describe("loadAgentInstructionsPrefix", () => {
       expect(loaded.prefix).not.toContain("The above SOUL.md content was loaded");
       expect(loaded.prefix).not.toContain("The above TOOLS.md content was loaded");
       expect(loaded.prefix).not.toContain("The above MEMORY.md content was loaded");
-      expect(loaded.prefix).toContain("The above instruction files were loaded from $AGENT_HOME/instructions/SOUL.md, $AGENT_HOME/instructions/TOOLS.md, and $AGENT_HOME/instructions/MEMORY.md.");
+      expect(loaded.prefix).toContain("The above SOUL.md, TOOLS.md, MEMORY.md instruction files were loaded from $AGENT_HOME/instructions.");
       expect(loaded.prefix.match(/Resolve any relative file references from \$AGENT_HOME\/instructions\/\./g)).toHaveLength(1);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
@@ -965,7 +971,43 @@ describe("runChildProcess", () => {
       controller.abort();
       await fs.rm(root, { recursive: true, force: true });
     }
-  });
+  }, 10_000);
+
+  it.runIf(process.platform === "win32")("times out Windows cmd wrappers without waiting for the wrapped process", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-run-child-process-cmd-timeout-"));
+    const scriptPath = path.join(root, "slow-child.mjs");
+    const wrapperPath = path.join(root, "slow-child.cmd");
+    await fs.writeFile(
+      scriptPath,
+      [
+        "process.on('SIGTERM', () => {});",
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(
+      wrapperPath,
+      `@echo off\r\n"${process.execPath}" "${scriptPath}"\r\n`,
+      "utf8",
+    );
+
+    const startedAt = Date.now();
+
+    try {
+      const result = await runChildProcess("run-child-process-cmd-timeout", wrapperPath, [], {
+        cwd: root,
+        env: {},
+        timeoutSec: 1,
+        graceSec: 1,
+        onLog: async () => {},
+      });
+
+      expect(result.timedOut).toBe(true);
+      expect(Date.now() - startedAt).toBeLessThan(8_000);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 10_000);
 });
 
 describe("syncLocalCliCredentialHomeEntries", () => {

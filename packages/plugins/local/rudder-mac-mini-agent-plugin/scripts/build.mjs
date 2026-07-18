@@ -8,6 +8,13 @@ const common = {
 };
 
 await esbuild.build({
+  entryPoints: ["src/constants.ts"],
+  outfile: "dist/constants.js",
+  bundle: false,
+  ...common,
+});
+
+await esbuild.build({
   entryPoints: ["src/manifest.ts"],
   outfile: "dist/manifest.js",
   bundle: false,
@@ -25,6 +32,13 @@ await esbuild.build({
   entryPoints: ["src/client.ts"],
   outfile: "dist/client.js",
   bundle: true,
+  ...common,
+});
+
+await esbuild.build({
+  entryPoints: ["src/discord-relay.ts"],
+  outfile: "dist/discord-relay.js",
+  bundle: false,
   ...common,
 });
 

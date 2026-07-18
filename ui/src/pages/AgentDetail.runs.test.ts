@@ -49,6 +49,17 @@ describe("getRunListSummary", () => {
     }))).toBe("The run hit a system-level execution problem. Rudder saved the technical details for diagnostics.");
   });
 
+  it("shows recoverable chat failure guidance in failed run summaries", () => {
+    expect(getRunListSummary(run({
+      status: "failed",
+      error: "Chat adapter completed without the required Rudder result sentinel",
+      errorCode: "chat_result_missing_sentinel",
+      resultJson: {
+        userMessage: "The assistant finished without a final Rudder reply. Rudder saved the attempt and transcript; retry when ready.",
+      },
+    }))).toBe("The assistant finished without a final Rudder reply. Rudder saved the attempt and transcript; retry when ready.");
+  });
+
   it("keeps successful run summaries visible", () => {
     expect(getRunListSummary(run({
       status: "succeeded",
@@ -84,5 +95,18 @@ describe("getRunListSummary", () => {
       { label: "Conversation", value: "chat-1", href: "/messenger/chat/chat-1" },
       { label: "Message", value: "assistant-message-1" },
     ]);
+  });
+
+  it("marks Feishu-sourced chat runs in the run detail facts", () => {
+    expect(runDetailFacts(run({
+      invocationSource: "chat",
+      triggerDetail: "chat_assistant_reply_stream",
+      chatConversationId: "chat-1",
+      contextSnapshot: {
+        source: "feishu",
+        conversationId: "chat-1",
+        userMessageId: "user-message-1",
+      },
+    }))).toContainEqual({ label: "Source", value: "Feishu", badge: true });
   });
 });

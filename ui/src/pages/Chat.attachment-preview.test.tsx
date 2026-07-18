@@ -8,7 +8,7 @@ import {
   resolveChatPendingAttachmentScopeKey,
   updateChatPendingAttachmentsForScope,
 } from "@/lib/chat-pending-attachments";
-import type { ChatConversation, ChatMessage, ChatQueuedMessage, ChatQueueSnapshot, Project } from "@rudderhq/shared";
+import { buildAgentMentionHref, buildChatMentionHref, buildIssueMentionHref, type ChatConversation, type ChatMessage, type ChatQueuedMessage, type ChatQueueSnapshot, type Project } from "@rudderhq/shared";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -28,6 +28,8 @@ const mockState = vi.hoisted(() => ({
   messagesByChatId: {} as Record<string, ChatMessage[]>,
   pendingChatDetailIds: new Set<string>(),
   projects: [] as Project[],
+  workspaceDirectories: {} as Record<string, { directoryPath: string; entries: Array<{ name: string; path: string; isDirectory: boolean; displayLabel?: string }> }>,
+  workspaceFiles: {} as Record<string, { filePath: string; content: string | null; contentType: string | null; previewKind: "text" | "image" | "pdf" | "binary"; contentPath: string | null; truncated: boolean }>,
   queueSnapshot: { activeGenerationId: null, items: [] } as ChatQueueSnapshot,
   cancelQueuedMessage: vi.fn(),
   createQueuedMessage: vi.fn(),
@@ -39,6 +41,7 @@ const mockState = vi.hoisted(() => ({
   navigate: vi.fn(),
   pushToast: vi.fn(),
   queryKeys: [] as unknown[][],
+  getQueryData: vi.fn(),
   sendInFlightByChatId: {} as Record<string, true>,
   sendMessageStream: vi.fn(),
   setQueriesData: vi.fn(),
@@ -87,6 +90,24 @@ vi.mock("@tanstack/react-query", () => ({
         error: null,
       };
     }
+    if (queryKey[0] === "organizations" && queryKey[2] === "workspace-files") {
+      const directoryPath = String(queryKey[3] ?? "");
+      return {
+        data: mockState.workspaceDirectories[directoryPath] ?? { directoryPath, entries: [] },
+        isPending: false,
+        isLoading: false,
+        error: null,
+      };
+    }
+    if (queryKey[0] === "organizations" && queryKey[2] === "workspace-file") {
+      const filePath = String(queryKey[3] ?? "");
+      return {
+        data: mockState.workspaceFiles[filePath] ?? null,
+        isPending: false,
+        isLoading: false,
+        error: null,
+      };
+    }
     if (queryKey[0] === "agents") {
       return {
         data: [{ id: "agent-1", name: "Wesley", role: "engineer", title: "Founding Engineer", status: "active", icon: null }],
@@ -111,6 +132,7 @@ vi.mock("@tanstack/react-query", () => ({
     },
   }),
   useQueryClient: () => ({
+    getQueryData: mockState.getQueryData,
     invalidateQueries: mockState.invalidateQueries,
     setQueryData: mockState.setQueryData,
     setQueriesData: mockState.setQueriesData,
@@ -216,6 +238,7 @@ vi.mock("@/components/MarkdownEditor", async () => {
 });
 
 let cleanupFn: (() => void) | null = null;
+let scrollIntoViewMock: ReturnType<typeof vi.fn>;
 let storageState: Record<string, string> = {};
 
 function chat(overrides: Partial<ChatConversation> = {}): ChatConversation {
@@ -246,6 +269,8 @@ function chat(overrides: Partial<ChatConversation> = {}): ChatConversation {
     needsAttention: false,
     resolvedAt: null,
     contextLinks: [],
+    sourceMetadata: null,
+    mutability: "native_chat",
     chatRuntime: {
       sourceType: "agent",
       sourceLabel: "Wesley",
@@ -428,6 +453,21 @@ function pendingAskUser(overrides: Partial<ChatMessage> = {}): ChatMessage {
     createdAt: new Date("2026-05-12T09:03:00.000Z"),
     updatedAt: new Date("2026-05-12T09:03:00.000Z"),
     ...overrides,
+  });
+}
+
+function longConversationMessages(count: number) {
+  return Array.from({ length: count }, (_, index) => {
+    const messageNumber = index + 1;
+    const isUserMessage = index % 2 === 0;
+    return message({
+      id: `long-message-${messageNumber}`,
+      role: isUserMessage ? "user" : "assistant",
+      body: `Checkpoint ${messageNumber}: ${isUserMessage ? "operator context" : "assistant progress"} for a long conversation.`,
+      replyingAgentId: isUserMessage ? null : "agent-1",
+      createdAt: new Date(`2026-05-12T10:${String(messageNumber).padStart(2, "0")}:00.000Z`),
+      updatedAt: new Date(`2026-05-12T10:${String(messageNumber).padStart(2, "0")}:00.000Z`),
+    });
   });
 }
 
@@ -614,6 +654,8 @@ beforeEach(() => {
       color: "#2f80ed",
     }),
   ];
+  mockState.workspaceDirectories = {};
+  mockState.workspaceFiles = {};
   mockState.messagesByChatId = {
     "chat-1": [imageMessage(), pendingIssueProposal()],
     "chat-2": [message({ id: "other-message-1", conversationId: "chat-2", body: "Other chat" })],
@@ -638,6 +680,7 @@ beforeEach(() => {
   mockState.navigate.mockReset();
   mockState.pushToast.mockReset();
   mockState.queryKeys = [];
+  mockState.getQueryData.mockReset();
   mockState.sendInFlightByChatId = {};
   mockState.sendMessageStream.mockReset();
   mockState.setQueriesData.mockReset();
@@ -689,6 +732,11 @@ beforeEach(() => {
     configurable: true,
     value: vi.fn(),
   });
+  scrollIntoViewMock = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    value: scrollIntoViewMock,
+  });
 });
 
 afterEach(() => {
@@ -703,10 +751,241 @@ describe("Chat mention sources", () => {
     renderChat();
 
     const chatListStatuses = mockState.queryKeys
-      .filter((queryKey) => queryKey[0] === "chats" && queryKey.length === 3)
+      .filter((queryKey) => queryKey[0] === "chats" && queryKey[3] === "preview")
       .map((queryKey) => queryKey[2]);
     expect(chatListStatuses).toContain("active");
     expect(chatListStatuses).not.toContain("all");
+  });
+});
+
+describe("Chat Side Panel link handling", () => {
+  it("opens a supported chat reference in the Side Panel without leaving the current chat", async () => {
+    mockState.messagesByChatId = {
+      "chat-1": [
+        message({
+          id: "assistant-side-panel-link",
+          role: "assistant",
+          body: `Inspect [Other chat](${buildChatMentionHref("chat-2")}) before replying.`,
+          replyingAgentId: "agent-1",
+          createdAt: new Date("2026-05-12T09:06:00.000Z"),
+          updatedAt: new Date("2026-05-12T09:06:00.000Z"),
+        }),
+      ],
+      "chat-2": [message({ id: "other-message-1", conversationId: "chat-2", body: "Other chat side panel content" })],
+    };
+
+    const { container } = renderChat();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const chatReference = container.querySelector<HTMLAnchorElement>('a[data-mention-kind="chat"]');
+    expect(chatReference).not.toBeNull();
+
+    await act(async () => {
+      chatReference?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      await Promise.resolve();
+    });
+
+    const sidePanel = container.querySelector<HTMLElement>("[data-testid='chat-side-panel']");
+    expect(sidePanel).not.toBeNull();
+    expect(sidePanel?.textContent).toContain("Other chat");
+    expect(sidePanel?.textContent).toContain("1 message");
+    expect(mockState.navigate).not.toHaveBeenCalledWith("/messenger/chat/chat-2");
+  });
+
+  it("keeps multiple Side Panel chat targets as deduplicated focusable tabs", async () => {
+    mockState.conversations = [
+      chat({ id: "chat-1", title: "Current chat" }),
+      chat({ id: "chat-2", title: "Other chat", lastMessageAt: new Date("2026-05-12T09:10:00.000Z") }),
+      chat({ id: "chat-3", title: "Third chat", lastMessageAt: new Date("2026-05-12T09:11:00.000Z") }),
+    ];
+    mockState.messagesByChatId = {
+      "chat-1": [
+        message({
+          id: "assistant-side-panel-tabs",
+          role: "assistant",
+          body: `Compare [Other chat](${buildChatMentionHref("chat-2")}) with [Third chat](${buildChatMentionHref("chat-3")}).`,
+          replyingAgentId: "agent-1",
+          createdAt: new Date("2026-05-12T09:06:00.000Z"),
+          updatedAt: new Date("2026-05-12T09:06:00.000Z"),
+        }),
+      ],
+      "chat-2": [message({ id: "other-message-1", conversationId: "chat-2", body: "Other chat side panel content" })],
+      "chat-3": [message({ id: "third-message-1", conversationId: "chat-3", body: "Third chat side panel content" })],
+    };
+
+    const { container } = renderChat();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const chatReferences = Array.from(container.querySelectorAll<HTMLAnchorElement>('a[data-mention-kind="chat"]'));
+    expect(chatReferences).toHaveLength(2);
+
+    await act(async () => {
+      chatReferences[0]?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      await Promise.resolve();
+    });
+    const currentChatReferences = Array.from(container.querySelectorAll<HTMLAnchorElement>('a[data-mention-kind="chat"]'));
+    await act(async () => {
+      currentChatReferences[1]?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      await Promise.resolve();
+    });
+
+    let tabs = Array.from(container.querySelectorAll<HTMLElement>("[data-testid='chat-side-panel-tab']"));
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]?.textContent).toContain("Other chat");
+    expect(tabs[1]?.textContent).toContain("Third chat");
+    expect(tabs[1]?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector("[data-testid='chat-side-panel']")?.textContent).toContain("Third chat side panel content");
+
+    const refreshedChatReferences = Array.from(container.querySelectorAll<HTMLAnchorElement>('a[data-mention-kind="chat"]'));
+    await act(async () => {
+      refreshedChatReferences[0]?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      await Promise.resolve();
+    });
+
+    tabs = Array.from(container.querySelectorAll<HTMLElement>("[data-testid='chat-side-panel-tab']"));
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector("[data-testid='chat-side-panel']")?.textContent).toContain("Other chat side panel content");
+
+    const closeButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("[data-testid='chat-side-panel-tab-close']"));
+    await act(async () => {
+      closeButtons[0]?.click();
+      await Promise.resolve();
+    });
+
+    tabs = Array.from(container.querySelectorAll<HTMLElement>("[data-testid='chat-side-panel-tab']"));
+    expect(tabs).toHaveLength(0);
+    expect(container.querySelector("[data-testid='chat-side-panel']")?.textContent).toContain("Third chat side panel content");
+  });
+
+  it("opens the Library browser from the plus menu with a file-count summary and file drill-in", async () => {
+    mockState.workspaceDirectories = {
+      "": {
+        directoryPath: "",
+        entries: [
+          { name: "docs", path: "docs", isDirectory: true },
+          { name: "notes.md", path: "notes.md", isDirectory: false },
+        ],
+      },
+      docs: {
+        directoryPath: "docs",
+        entries: [{ name: "guide.md", path: "docs/guide.md", isDirectory: false }],
+      },
+    };
+    mockState.workspaceFiles = {
+      "notes.md": {
+        filePath: "notes.md",
+        content: "# Side Panel notes",
+        contentType: "text/markdown",
+        previewKind: "text",
+        contentPath: null,
+        truncated: false,
+      },
+    };
+    mockState.messagesByChatId = {
+      "chat-1": [message({ id: "library-menu-message", body: "Open the library browser." })],
+    };
+
+    const { container } = renderChat();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const plusTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Add files and options"]');
+    expect(plusTrigger).not.toBeNull();
+    await act(async () => {
+      plusTrigger?.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+      await Promise.resolve();
+    });
+
+    const openLibraryOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (candidate) => candidate.textContent?.includes("Open Library in Side Panel"),
+    );
+    expect(openLibraryOption).not.toBeUndefined();
+
+    await act(async () => {
+      openLibraryOption?.click();
+      await Promise.resolve();
+    });
+
+    let sidePanel = container.querySelector<HTMLElement>("[data-testid='chat-side-panel']");
+    expect(sidePanel).not.toBeNull();
+    expect(sidePanel?.textContent).toContain("Library root");
+    expect(sidePanel?.textContent).toContain("1 file · 1 folder");
+    expect(sidePanel?.textContent).toContain("notes.md");
+
+    const docsButton = Array.from(sidePanel!.querySelectorAll<HTMLButtonElement>("button")).find(
+      (candidate) => candidate.textContent?.includes("docs"),
+    );
+    expect(docsButton).not.toBeUndefined();
+    expect(docsButton?.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => {
+      docsButton?.click();
+      await Promise.resolve();
+    });
+
+    sidePanel = container.querySelector<HTMLElement>("[data-testid='chat-side-panel']");
+    expect(docsButton?.getAttribute("aria-expanded")).toBe("true");
+    expect(sidePanel?.textContent).toContain("guide.md");
+
+    const notesButton = Array.from(sidePanel!.querySelectorAll<HTMLButtonElement>("button")).find(
+      (candidate) => candidate.textContent?.includes("notes.md"),
+    );
+    expect(notesButton).not.toBeUndefined();
+
+    await act(async () => {
+      notesButton?.click();
+      await Promise.resolve();
+    });
+
+    sidePanel = container.querySelector<HTMLElement>("[data-testid='chat-side-panel']");
+    expect(sidePanel?.textContent).toContain("# Side Panel notes");
+    expect(container.querySelectorAll("[data-testid='chat-side-panel-tab']")).toHaveLength(2);
+  });
+
+  it("uses a mobile overlay Side Panel without removing the Chat composer", async () => {
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: query.includes("max-width: 767px"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })));
+    mockState.workspaceDirectories = {
+      "": {
+        directoryPath: "",
+        entries: [{ name: "notes.md", path: "notes.md", isDirectory: false }],
+      },
+    };
+    mockState.messagesByChatId = {
+      "chat-1": [message({ id: "mobile-side-panel-message", body: "Open the side panel." })],
+    };
+
+    const { container } = renderChat();
+    const sidePanelTrigger = container.querySelector<HTMLButtonElement>('[data-testid="chat-side-panel-trigger"]');
+    expect(sidePanelTrigger).not.toBeNull();
+    expect(sidePanelTrigger?.textContent?.trim()).toBe("");
+    expect(sidePanelTrigger?.className).toContain("w-7");
+    expect(sidePanelTrigger?.title).toBe("Open Side Panel");
+
+    await act(async () => {
+      sidePanelTrigger?.click();
+      await Promise.resolve();
+    });
+
+    const sidePanel = container.querySelector<HTMLElement>("[data-testid='chat-side-panel']");
+    expect(sidePanel).not.toBeNull();
+    expect(sidePanel?.className).toContain("fixed");
+    expect(sidePanel?.className).toContain("inset-x-3");
+    expect(container.querySelector("textarea[aria-label='Composer draft']")).not.toBeNull();
   });
 });
 
@@ -809,6 +1088,114 @@ describe("Chat route loading", () => {
     expect(container.querySelector("[data-testid='chat-composer-toolbar']")).toBeNull();
     expect(container.querySelector("[data-testid='chat-empty-state-tabs']")).toBeNull();
     expect(container.textContent).not.toContain("Scope a new feature");
+  });
+});
+
+describe("Chat message scroll map", () => {
+  it("stays hidden until a conversation has more than five user messages", async () => {
+    mockState.messagesByChatId = {
+      "chat-1": longConversationMessages(10),
+    };
+
+    const { container } = renderChat();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector("[data-testid='chat-scroll-map']")).toBeNull();
+  });
+
+  it("previews long conversation positions and jumps to the selected message", async () => {
+    mockState.messagesByChatId = {
+      "chat-1": longConversationMessages(12),
+    };
+
+    const { container } = renderChat();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const scrollMap = container.querySelector<HTMLElement>("[data-testid='chat-scroll-map']");
+    expect(scrollMap).not.toBeNull();
+    expect(scrollMap?.querySelectorAll("[data-testid^='chat-scroll-map-marker-']")).toHaveLength(6);
+    expect(scrollMap?.className).toContain("w-4");
+    expect(scrollMap?.className).toContain("gap-0.5");
+    expect(container.querySelector<HTMLElement>("[data-testid='chat-messages-shell']")?.className).toContain("relative");
+    expect(container.querySelector<HTMLElement>("[data-testid='chat-messages-content']")?.className).not.toContain("ml-5");
+    expect(container.querySelector<HTMLElement>("[data-testid='chat-messages-content']")?.className).toContain("pb-4");
+
+    const marker = container.querySelector<HTMLButtonElement>("[data-testid='chat-scroll-map-marker-long-message-7']");
+    expect(marker).not.toBeNull();
+
+    await act(async () => {
+      marker?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    const preview = document.body.querySelector<HTMLElement>("[data-testid='chat-scroll-map-preview']");
+    expect(preview).not.toBeNull();
+    expect(preview?.textContent).toContain("Checkpoint 7");
+    expect(preview?.textContent).toContain("operator context");
+    expect(preview?.textContent).toContain("assistant progress");
+    expect(preview?.className).toContain("w-[40rem]");
+    expect(preview?.className).toContain("bg-[rgba(42,42,42,0.94)]");
+    expect(preview?.className).toContain("rounded-[18px]");
+
+    await act(async () => {
+      marker?.click();
+      await Promise.resolve();
+    });
+
+    const targetMessage = container.querySelector("[data-message-id='long-message-7']");
+    const targetBubble = targetMessage?.querySelector("[data-testid='chat-user-message-bubble']");
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: "center", behavior: "smooth" });
+    expect(targetMessage?.className).not.toContain("chat-message-jump-highlight");
+    expect(targetBubble?.className).toContain("chat-message-jump-highlight");
+  });
+
+  it("renders markdown tokens in hover previews without exposing raw mention protocols", async () => {
+    mockState.messagesByChatId = {
+      "chat-1": [
+        ...longConversationMessages(12),
+        message({
+          id: "token-message",
+          role: "user",
+          body: `Ask [Heidi](${buildAgentMentionHref("agent-123", "code")}) to review \`verification\` and [ZST-789](${buildIssueMentionHref("issue-789", "ZST-789", null, "in_progress")}).`,
+          createdAt: new Date("2026-05-12T10:13:00.000Z"),
+          updatedAt: new Date("2026-05-12T10:13:00.000Z"),
+        }),
+        message({
+          id: "token-assistant",
+          role: "assistant",
+          body: `The agent reply mentions [Heidi](${buildAgentMentionHref("agent-123", "code")}) and keeps \`agent://\` as code only.`,
+          replyingAgentId: "agent-1",
+          createdAt: new Date("2026-05-12T10:14:00.000Z"),
+          updatedAt: new Date("2026-05-12T10:14:00.000Z"),
+        }),
+      ],
+    };
+
+    const { container } = renderChat();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const marker = container.querySelector<HTMLButtonElement>("[data-testid='chat-scroll-map-marker-token-message']");
+    expect(marker).not.toBeNull();
+
+    await act(async () => {
+      marker?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    const preview = document.body.querySelector<HTMLElement>("[data-testid='chat-scroll-map-preview']");
+    expect(preview).not.toBeNull();
+    expect(preview?.textContent).toContain("Heidi");
+    expect(preview?.textContent).toContain("verification");
+    expect(preview?.innerHTML).toContain('data-mention-kind="agent"');
+    expect(preview?.innerHTML).toContain('data-mention-kind="issue"');
+    expect(preview?.innerHTML).not.toContain("agent://agent-123");
+    expect(preview?.innerHTML).not.toContain("issue://issue-789");
   });
 });
 
@@ -935,7 +1322,7 @@ describe("Chat streaming controls", () => {
     expect(mockState.sendMessageStream).not.toHaveBeenCalled();
   });
 
-  it("renders running queued follow-ups without editable queue actions", () => {
+  it("renders claimed queued follow-ups without editable queue actions before delivery", () => {
     mockState.messagesByChatId = {
       "chat-1": [message({ id: "user-message-1", body: "Please draft a plan." })],
     };
@@ -943,7 +1330,7 @@ describe("Chat streaming controls", () => {
       activeGenerationId: "generation-1",
       items: [
         queuedMessage({
-          status: "running",
+          status: "dequeue_claimed",
           payload: {
             body: "Already delivering",
             attachmentIds: [],
@@ -967,17 +1354,145 @@ describe("Chat streaming controls", () => {
     expect(queueItem?.querySelector("button[aria-label='Delete queued message']")).toBeNull();
     expect(queueItem?.textContent).not.toContain("Steer");
   });
+
+  it("hides queued follow-ups after the queued message is delivered", () => {
+    mockState.messagesByChatId = {
+      "chat-1": [message({ id: "user-message-1", body: "Please draft a plan." })],
+    };
+    mockState.queueSnapshot = {
+      activeGenerationId: "generation-2",
+      items: [
+        queuedMessage({
+          status: "running",
+          sourceMessageId: "user-message-2",
+          deliveredMessageId: "user-message-2",
+          payload: {
+            body: "Already delivered",
+            attachmentIds: [],
+            projectId: null,
+            skillRefs: [],
+            accessMode: null,
+            model: null,
+            effort: null,
+            metadata: null,
+          },
+        }),
+      ],
+    };
+
+    const { container } = renderChat();
+
+    expect(container.querySelector("[data-testid='chat-running-queue']")).toBeNull();
+    expect(container.textContent).not.toContain("Already delivered");
+  });
+});
+
+describe("Feishu-backed chat controls", () => {
+  function feishuChat(overrides: Partial<ChatConversation> = {}) {
+    return chat({
+      mutability: "external_bound_chat",
+      sourceMetadata: {
+        source: "agent_integration",
+        provider: "feishu",
+        integrationId: "integration-1",
+        externalChatId: "oc_chat",
+        externalChatType: "p2p",
+      },
+      ...overrides,
+    });
+  }
+
+  it("shows a read-only fork CTA instead of sending Feishu quick commands", async () => {
+    mockState.conversations = [feishuChat()];
+    mockState.messagesByChatId = {
+      "chat-1": [message({ id: "plain-user-message", body: "Message from Feishu" })],
+    };
+
+    const { container } = renderChat();
+
+    expect(container.querySelector("[data-testid='chat-external-bound-readonly']")).not.toBeNull();
+    expect(container.querySelector("textarea[aria-label='Composer draft']")).toBeNull();
+    expect(container.querySelector("[data-testid='feishu-quick-command']")).toBeNull();
+    const forkButton = container.querySelector<HTMLButtonElement>("[data-testid='chat-fork-to-continue']");
+    expect(forkButton).not.toBeNull();
+
+    await act(async () => {
+      forkButton?.click();
+      await Promise.resolve();
+    });
+
+    expect(mockState.sendMessageStream).not.toHaveBeenCalled();
+    expect(mockState.mutations.at(-1)).toEqual({ chatId: "chat-1" });
+  });
+
+  it("allows normal composer controls in a native fork from Feishu", () => {
+    mockState.conversations = [
+      chat({
+        id: "chat-fork",
+        title: "Forked Feishu chat",
+        forkedFromConversationId: "chat-1",
+        forkRootConversationId: "chat-1",
+        mutability: "native_fork_from_external",
+      }),
+    ];
+    mockState.conversationId = "chat-fork";
+    mockState.messagesByChatId = {
+      "chat-fork": [message({ id: "fork-message", conversationId: "chat-fork", body: "Continue in Rudder" })],
+    };
+
+    const { container } = renderChat();
+
+    expect(container.querySelector("[data-testid='chat-external-bound-readonly']")).toBeNull();
+    expect(container.querySelector("textarea[aria-label='Composer draft']")).not.toBeNull();
+  });
+
+  it("hides local mutation actions for Feishu-backed chats", async () => {
+    mockState.conversations = [feishuChat()];
+    mockState.messagesByChatId = {
+      "chat-1": [message({ id: "plain-user-message", body: "Message from Feishu" })],
+    };
+
+    const { container } = renderChat();
+    const sidePanelTrigger = container.querySelector<HTMLButtonElement>('[data-testid="chat-side-panel-trigger"]');
+    expect(sidePanelTrigger).not.toBeNull();
+
+    await act(async () => {
+      sidePanelTrigger?.click();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector("[data-testid='chat-side-panel']")?.textContent).toContain("Library root");
+
+    const actionsTrigger = container.querySelector<HTMLButtonElement>('[data-testid="chat-actions-trigger"]');
+    expect(actionsTrigger).not.toBeNull();
+
+    await act(async () => {
+      actionsTrigger?.dispatchEvent(new MouseEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+      }));
+      await Promise.resolve();
+    });
+
+    expect(document.body.textContent).toContain("Pin");
+    expect(document.body.textContent).toContain("Fork");
+    expect(document.body.textContent).toContain("Open Side Panel");
+    expect(document.body.textContent).not.toContain("Rename");
+    expect(document.body.textContent).not.toContain("Regenerate title");
+    expect(document.body.textContent).not.toContain("Delete");
+    expect(document.body.textContent).not.toContain("Archive");
+  });
 });
 
 describe("Chat attachment previews", () => {
-  it("does not over-cancel the workspace main padding on desktop", () => {
+  it("renders the chat workspace as an internal card without negative shell margins", () => {
     const { container } = renderChat();
 
     const shell = container.querySelector(".chat-shell");
-    expect(shell?.className).toContain("md:-mx-3.5");
-    expect(shell?.className).toContain("lg:-mx-5");
-    expect(shell?.className).not.toContain("md:-mx-6");
-    expect(shell?.className).not.toContain("lg:-mx-7");
+    expect(shell?.className).not.toContain("md:-mx-3.5");
+    expect(shell?.className).not.toContain("lg:-mx-5");
+    expect(container.querySelector("main.workspace-main-card")).not.toBeNull();
   });
 
   it("opens message image previews while a pending proposal hides the composer and clears on conversation change", () => {
@@ -1638,6 +2153,27 @@ describe("Chat project context selector", () => {
     expect(projectMenu).not.toBeNull();
     expect(projectMenu?.textContent).toContain("Rudder mkt");
     expect(projectMenu?.textContent).not.toMatch(/\b\d+\s+resources\b/u);
+  });
+
+  it("hides the no-project selector after a conversation starts without project context", () => {
+    mockState.conversations = [chat({ id: "chat-1" })];
+    mockState.messagesByChatId = {
+      "chat-1": [
+        message({
+          id: "message-1",
+          role: "user",
+          kind: "message",
+          body: "What skill do you have?",
+          createdAt: new Date("2026-05-12T09:01:00.000Z"),
+          updatedAt: new Date("2026-05-12T09:01:00.000Z"),
+        }),
+      ],
+    };
+    mockState.projects = [project({ name: "Rudder mkt" })];
+
+    const { container } = renderChat();
+
+    expect(container.querySelector("[data-testid='chat-project-selector']")).toBeNull();
   });
 
   it("locks the project selector after a conversation already has project context", () => {

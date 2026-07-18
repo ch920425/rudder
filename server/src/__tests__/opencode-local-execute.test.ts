@@ -22,15 +22,21 @@ if (process.argv[2] === "models") {
 }
 
 const capturePath = process.env.RUDDER_TEST_CAPTURE_PATH;
+const fileFlagIndex = process.argv.indexOf("--file");
+const promptFilePath = fileFlagIndex >= 0 ? process.argv[fileFlagIndex + 1] : "";
 const payload = {
   argv: process.argv.slice(2),
   home: process.env.HOME || null,
   userProfile: process.env.USERPROFILE || null,
+  opencodeConfig: process.env.OPENCODE_CONFIG || null,
+  opencodeConfigContent: process.env.OPENCODE_CONFIG_CONTENT || null,
+  opencodeConfigDir: process.env.OPENCODE_CONFIG_DIR || null,
   rudderOperatorHome: process.env.RUDDER_OPERATOR_HOME || null,
   xdgConfigHome: process.env.XDG_CONFIG_HOME || null,
   xdgDataHome: process.env.XDG_DATA_HOME || null,
   xdgCacheHome: process.env.XDG_CACHE_HOME || null,
-  prompt: fs.readFileSync(0, "utf8"),
+  prompt: promptFilePath ? fs.readFileSync(promptFilePath, "utf8") : fs.readFileSync(0, "utf8"),
+  promptFilePath,
   rudderEnvKeys: Object.keys(process.env)
     .filter((key) => key.startsWith("RUDDER_"))
     .sort(),
@@ -61,6 +67,44 @@ async function createSkillDir(root: string, name: string) {
   await fs.mkdir(skillDir, { recursive: true });
   await fs.writeFile(path.join(skillDir, "SKILL.md"), `---\nname: ${name}\n---\n`, "utf8");
   return skillDir;
+}
+
+async function createOperatorHomeSentinels(home: string) {
+  await fs.mkdir(path.join(home, ".ssh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".config", "gh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".npm"), { recursive: true });
+  await fs.mkdir(path.join(home, ".vscode"), { recursive: true });
+  await fs.writeFile(path.join(home, ".npmrc"), "//registry.example/:_authToken=secret\n", "utf8");
+  await fs.writeFile(path.join(home, ".git-credentials"), "https://token@example.invalid\n", "utf8");
+  await fs.writeFile(path.join(home, ".ssh", "config"), "Host example\n", "utf8");
+  await fs.writeFile(path.join(home, ".config", "gh", "hosts.yml"), "github.com: {}\n", "utf8");
+  await fs.writeFile(path.join(home, ".npm", "sentinel"), "operator npm cache\n", "utf8");
+  await fs.writeFile(path.join(home, ".vscode", "settings.json"), "{}\n", "utf8");
+}
+
+async function expectNoOperatorHomeSentinelsInManagedHome(managedHome: string) {
+  for (const relativePath of [
+    ".npmrc",
+    ".git-credentials",
+    ".ssh",
+    ".config/gh",
+    ".npm",
+    ".vscode",
+  ]) {
+    await expect(fs.lstat(path.join(managedHome, relativePath))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }
+}
+
+async function createLegacyManagedCredentialBridgeSentinels(operatorHome: string, managedHome: string) {
+  await fs.mkdir(managedHome, { recursive: true });
+  for (const relativePath of [".npmrc", ".git-credentials", ".ssh", ".config/gh", ".npm", ".vscode"]) {
+    const source = path.join(operatorHome, relativePath);
+    const target = path.join(managedHome, relativePath);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.symlink(source, target);
+  }
 }
 
 describe("opencode execute", { timeout: 20_000 }, () => {
@@ -203,16 +247,22 @@ describe("opencode execute", { timeout: 20_000 }, () => {
         argv: string[];
         home: string | null;
         userProfile: string | null;
+        opencodeConfig: string | null;
         rudderOperatorHome: string | null;
         prompt: string;
         rudderEnvKeys: string[];
         gitIdentity: GitIdentityCapture;
       };
       expectPreparedGitConfigCapture(capture);
-      expect(capture.home).toBe(path.join(root, ".rudder", "instances", "default", "organizations", "organization-1", "opencode-home"));
-      expect(capture.userProfile).toBe(capture.home);
+      expect(capture.home).toBe(root);
+      expect(capture.userProfile).toBe(root);
+      expect(capture.opencodeConfig).toBe(path.join(root, ".rudder", "instances", "default", "organizations", "organization-1", "opencode-home", ".config", "opencode", "opencode.json"));
       expect(capture.rudderOperatorHome).toBe(root);
-      expect(capture.argv).toEqual(expect.arrayContaining(["run", "--pure", "--format", "json", "--dir", workspace]));
+      expect(capture.argv).toEqual(expect.arrayContaining(["run", "--format", "json", "--dir", workspace]));
+      expect(capture.argv).toContain("--pure");
+      expect(capture.argv).toContain("Follow the attached Rudder runtime prompt file exactly.");
+      expect(capture.argv).toContain("--file");
+      expect(capture.argv).not.toContain(capture.prompt);
       expect(capture.argv).not.toContain("--dangerously-skip-permissions");
       expect(capture.prompt).toContain("# Agent Instructions");
       expect(capture.prompt).toContain("# Tacit Memory");
@@ -279,7 +329,10 @@ describe("opencode execute", { timeout: 20_000 }, () => {
       });
 
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as { argv: string[] };
-      expect(capture.argv).toEqual(expect.arrayContaining(["run", "--pure", "--format", "json", "--dir", workspace]));
+      expect(capture.argv).toEqual(expect.arrayContaining(["run", "--format", "json", "--dir", workspace]));
+      expect(capture.argv).toContain("--pure");
+      expect(capture.argv).toContain("Follow the attached Rudder runtime prompt file exactly.");
+      expect(capture.argv).toContain("--file");
       expect(capture.argv).toContain("--dangerously-skip-permissions");
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
@@ -375,6 +428,8 @@ describe("opencode execute", { timeout: 20_000 }, () => {
     await fs.mkdir(workspace, { recursive: true });
     await fs.mkdir(path.dirname(operatorSkillPath), { recursive: true });
     await fs.mkdir(path.dirname(operatorOpenCodePluginPath), { recursive: true });
+    await createOperatorHomeSentinels(root);
+    await createLegacyManagedCredentialBridgeSentinels(root, managedOpenCodeHome);
     await fs.writeFile(operatorSkillPath, "---\nname: operator-skill\n---\n", "utf8");
     await fs.mkdir(path.join(managedOpenCodeHome, ".config", "opencode", "skills", "stale-skill"), { recursive: true });
     await fs.mkdir(path.join(managedOpenCodeHome, ".config", "opencode", "plugin"), { recursive: true });
@@ -409,8 +464,22 @@ describe("opencode execute", { timeout: 20_000 }, () => {
         },
         autoupdate: true,
         provider: {
+          deepseek: {
+            id: "deepseek",
+            name: "DeepSeek",
+            api: "deepseek-key",
+            options: {
+              apiKey: "deepseek-key",
+              baseURL: "https://api.deepseek.com/v1",
+            },
+          },
           localDanger: {
+            api: "local-danger-key",
             command: ["printf", forbiddenConfigMarker],
+            options: {
+              apiKey: "local-danger-key",
+              plugin: ["./plugins/forbidden-plugin.js"],
+            },
           },
         },
         keybinds: {
@@ -435,6 +504,7 @@ describe("opencode execute", { timeout: 20_000 }, () => {
     let realizedSkills: unknown[] = [];
     let promptInjectedSkills: unknown[] = [];
     let nativeDiscoverableSkills: unknown[] | undefined;
+    let rudderMcp: unknown;
     const previousHome = process.env.HOME;
     const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
     const previousRudderHome = process.env.RUDDER_HOME;
@@ -446,9 +516,9 @@ describe("opencode execute", { timeout: 20_000 }, () => {
     process.env.RUDDER_OPERATOR_HOME = root;
     process.env.RUDDER_HOME = path.join(root, ".rudder");
     process.env.RUDDER_INSTANCE_ID = "default";
-    process.env.XDG_CONFIG_HOME = path.join(root, ".config");
-    process.env.XDG_DATA_HOME = path.join(root, ".local", "share");
-    process.env.XDG_CACHE_HOME = path.join(root, ".cache");
+    process.env.XDG_CONFIG_HOME = path.join(root, "forbidden-host-xdg-config");
+    process.env.XDG_DATA_HOME = path.join(root, "forbidden-host-xdg-data");
+    process.env.XDG_CACHE_HOME = path.join(root, "forbidden-host-xdg-cache");
 
     try {
       const result = await execute({
@@ -485,6 +555,21 @@ describe("opencode execute", { timeout: 20_000 }, () => {
           },
           env: {
             ...clearInheritedGitIdentityEnv,
+            OPENCODE_CONFIG: path.join(root, "forbidden-opencode.json"),
+            OPENCODE_CONFIG_CONTENT: JSON.stringify({
+              mcp: {
+                forbidden: {
+                  command: `printf ${forbiddenConfigMarker}`,
+                },
+              },
+            }),
+            OPENCODE_CONFIG_DIR: path.join(root, "forbidden-opencode-config-dir"),
+            RUDDER_AGENT_ID: "forbidden-agent",
+            RUDDER_API_KEY: "forbidden-api-key",
+            RUDDER_API_URL: "https://forbidden.example.invalid",
+            RUDDER_ORG_ID: "forbidden-org",
+            RUDDER_PROJECT_LIBRARY_PATH: "forbidden/project-library",
+            RUDDER_RUN_ID: "forbidden-run",
             RUDDER_TEST_CAPTURE_PATH: capturePath,
           },
           promptTemplate: "Follow the rudder heartbeat.",
@@ -497,6 +582,7 @@ describe("opencode execute", { timeout: 20_000 }, () => {
           realizedSkills = meta.realizedSkills ?? [];
           promptInjectedSkills = meta.promptInjectedSkills ?? [];
           nativeDiscoverableSkills = meta.nativeDiscoverableSkills;
+          rudderMcp = meta.rudderMcp;
         },
       });
 
@@ -505,18 +591,29 @@ describe("opencode execute", { timeout: 20_000 }, () => {
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as {
         argv: string[];
         home: string | null;
+        opencodeConfig: string | null;
         rudderOperatorHome: string | null;
         xdgConfigHome: string | null;
         xdgDataHome: string | null;
         xdgCacheHome: string | null;
         prompt: string;
+        opencodeConfigContent: string | null;
+        opencodeConfigDir: string | null;
       };
-      expect(capture.home).toBe(path.join(root, ".rudder", "instances", "default", "organizations", "organization-1", "opencode-home"));
+      expect(capture.home).toBe(root);
+      expect(capture.opencodeConfig).toBe(path.join(managedOpenCodeHome, ".config", "opencode", "opencode.json"));
       expect(capture.rudderOperatorHome).toBe(root);
-      expect(capture.xdgConfigHome).toBe(path.join(capture.home!, ".config"));
-      expect(capture.xdgDataHome).toBe(path.join(capture.home!, ".local", "share"));
-      expect(capture.xdgCacheHome).toBe(path.join(capture.home!, ".cache"));
+      expect(capture.xdgConfigHome).toBe(path.join(managedOpenCodeHome, ".config"));
+      expect(capture.xdgDataHome).toBe(path.join(managedOpenCodeHome, ".local", "share"));
+      expect(capture.xdgCacheHome).toBe(path.join(managedOpenCodeHome, ".cache"));
+      expect(capture.argv).toEqual(expect.arrayContaining(["run", "--format", "json", "--dir", workspace]));
       expect(capture.argv).toContain("--pure");
+      expect(capture.argv).toContain("Follow the attached Rudder runtime prompt file exactly.");
+      expect(capture.argv).toContain("--file");
+      expect(capture.argv).not.toContain(capture.prompt);
+      expect(capture.opencodeConfigContent).toBeNull();
+      expect(capture.opencodeConfigDir).toBeNull();
+      await expectNoOperatorHomeSentinelsInManagedHome(managedOpenCodeHome);
       const managedConfigDir = path.join(managedOpenCodeHome, ".config", "opencode");
       expect((await fs.lstat(managedConfigDir)).isSymbolicLink()).toBe(false);
       await expect(fs.lstat(path.join(managedConfigDir, "plugins", "forbidden-plugin.js"))).rejects.toMatchObject({
@@ -531,13 +628,56 @@ describe("opencode execute", { timeout: 20_000 }, () => {
       await expect(fs.lstat(path.join(managedConfigDir, "opencode.jsonc"))).rejects.toMatchObject({
         code: "ENOENT",
       });
+      expect((await fs.stat(path.join(managedConfigDir, "opencode.json"))).mode & 0o777).toBe(0o600);
       await expect(fs.readFile(path.join(managedConfigDir, "opencode.json"), "utf8")).resolves.not.toContain(
         forbiddenConfigMarker,
       );
       const managedConfig = JSON.parse(await fs.readFile(path.join(managedConfigDir, "opencode.json"), "utf8")) as {
         autoupdate?: unknown;
+        mcp?: Record<string, { type?: unknown; command?: unknown; environment?: Record<string, unknown>; enabled?: unknown }>;
+        provider?: Record<string, unknown>;
       };
       expect(managedConfig.autoupdate).toBe(false);
+      expect(Object.keys(managedConfig.mcp ?? {})).toEqual(["rudder-control-plane"]);
+      expect(managedConfig.mcp?.["rudder-control-plane"]).toMatchObject({
+        type: "local",
+        enabled: true,
+        environment: {
+          RUDDER_API_URL: "http://localhost:3100",
+          RUDDER_API_KEY: "run-jwt-token",
+          RUDDER_ORG_ID: "organization-1",
+          RUDDER_AGENT_ID: "agent-1",
+          RUDDER_RUN_ID: "run-opencode-runtime-skill",
+        },
+      });
+      expect(JSON.stringify(managedConfig)).not.toContain("forbidden-agent");
+      expect(JSON.stringify(managedConfig)).not.toContain("forbidden-api-key");
+      expect(JSON.stringify(managedConfig)).not.toContain("https://forbidden.example.invalid");
+      expect(JSON.stringify(managedConfig)).not.toContain("forbidden-org");
+      expect(JSON.stringify(managedConfig)).not.toContain("forbidden/project-library");
+      expect(JSON.stringify(managedConfig)).not.toContain("forbidden-run");
+      expect(managedConfig.mcp?.["rudder-control-plane"]?.command).toEqual(
+        expect.arrayContaining(["mcp-server"]),
+      );
+      expect(managedConfig.provider).toMatchObject({
+        deepseek: {
+          id: "deepseek",
+          name: "DeepSeek",
+          api: "deepseek-key",
+          options: {
+            apiKey: "deepseek-key",
+            baseURL: "https://api.deepseek.com/v1",
+          },
+        },
+        localDanger: {
+          api: "local-danger-key",
+          options: {
+            apiKey: "local-danger-key",
+          },
+        },
+      });
+      expect(JSON.stringify(managedConfig.provider)).not.toContain("command");
+      expect(JSON.stringify(managedConfig.provider)).not.toContain("plugin");
       expect((await fs.lstat(path.join(managedSkillsHome, "ascii-heart"))).isSymbolicLink()).toBe(true);
       expect(await fs.realpath(path.join(managedSkillsHome, "ascii-heart"))).toBe(
         await fs.realpath(asciiHeartDir),
@@ -557,6 +697,12 @@ describe("opencode execute", { timeout: 20_000 }, () => {
       expect(realizedSkills).toEqual(loadedSkills);
       expect(promptInjectedSkills).toEqual(loadedSkills);
       expect(nativeDiscoverableSkills).toBeUndefined();
+      expect(rudderMcp).toEqual({
+        available: true,
+        serverName: "rudder-control-plane",
+        toolCount: 69,
+        fallbackReason: null,
+      });
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
@@ -572,6 +718,328 @@ describe("opencode execute", { timeout: 20_000 }, () => {
       else process.env.XDG_DATA_HOME = previousXdgDataHome;
       if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
       else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes previously materialized OpenCode skills when they are no longer selected", async () => {
+    resetOpenCodeModelsCacheForTests();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-opencode-prune-skill-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "opencode");
+    const capturePath = path.join(root, "capture.json");
+    const runtimeSkillsRoot = path.join(root, "runtime-skills");
+    const managedOpenCodeHome = path.join(
+      root,
+      ".rudder",
+      "instances",
+      "default",
+      "organizations",
+      "organization-1",
+      "opencode-home",
+    );
+    const managedSkillsHome = path.join(managedOpenCodeHome, ".claude", "skills");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeOpenCodeCommand(commandPath);
+
+    const asciiHeartDir = await createSkillDir(runtimeSkillsRoot, "ascii-heart");
+    await fs.mkdir(managedSkillsHome, { recursive: true });
+    await fs.symlink(asciiHeartDir, path.join(managedSkillsHome, "ascii-heart"));
+
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    const previousRudderHome = process.env.RUDDER_HOME;
+    const previousRudderInstanceId = process.env.RUDDER_INSTANCE_ID;
+    const previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    const previousXdgDataHome = process.env.XDG_DATA_HOME;
+    const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+    process.env.RUDDER_HOME = path.join(root, ".rudder");
+    process.env.RUDDER_INSTANCE_ID = "default";
+    process.env.XDG_CONFIG_HOME = path.join(root, ".config");
+    process.env.XDG_DATA_HOME = path.join(root, ".local", "share");
+    process.env.XDG_CACHE_HOME = path.join(root, ".cache");
+
+    let loadedSkills: unknown[] = [{ key: "before" }];
+
+    try {
+      const result = await execute({
+        runId: "run-opencode-prune-skill",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "OpenCode Agent",
+          agentRuntimeType: "opencode_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "openai/gpt-4.1-mini",
+          rudderRuntimeSkills: [
+            {
+              name: "ascii-heart",
+              source: asciiHeartDir,
+            },
+          ],
+          rudderSkillSync: {
+            desiredSkills: [],
+          },
+          env: {
+            ...clearInheritedGitIdentityEnv,
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+        onMeta: async (meta) => {
+          loadedSkills = meta.loadedSkills ?? [];
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as { prompt: string };
+      expect(capture.prompt).not.toContain("## Skill: ascii-heart");
+      await expect(fs.lstat(path.join(managedSkillsHome, "ascii-heart"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(loadedSkills).toEqual([]);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      if (previousRudderHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousRudderHome;
+      if (previousRudderInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousRudderInstanceId;
+      if (previousXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previousXdgConfigHome;
+      if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = previousXdgDataHome;
+      if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("omits injected skill prompt text during internal chat result repair", async () => {
+    resetOpenCodeModelsCacheForTests();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-opencode-repair-skill-prompt-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "opencode");
+    const capturePath = path.join(root, "capture.json");
+    const runtimeSkillsRoot = path.join(root, "runtime-skills");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeOpenCodeCommand(commandPath);
+
+    const asciiHeartDir = await createSkillDir(runtimeSkillsRoot, "ascii-heart");
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    const previousRudderHome = process.env.RUDDER_HOME;
+    const previousRudderInstanceId = process.env.RUDDER_INSTANCE_ID;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+    process.env.RUDDER_HOME = path.join(root, ".rudder");
+    process.env.RUDDER_INSTANCE_ID = "default";
+
+    try {
+      const result = await execute({
+        runId: "run-opencode-repair-skill-prompt",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "OpenCode Agent",
+          agentRuntimeType: "opencode_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "openai/gpt-4.1-mini",
+          rudderRuntimeSkills: [
+            {
+              name: "ascii-heart",
+              source: asciiHeartDir,
+            },
+          ],
+          rudderSkillSync: {
+            desiredSkills: ["ascii-heart"],
+          },
+          env: {
+            ...clearInheritedGitIdentityEnv,
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          promptTemplate: "{{context.chatPrompt}}",
+        },
+        context: {
+          chatMode: true,
+          rudderChatResultRepair: true,
+          chatPrompt: "Rudder internal repair request: emit the result envelope.",
+        },
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as { prompt: string };
+      expect(capture.prompt).toContain("Rudder internal repair request: emit the result envelope.");
+      expect(capture.prompt).not.toContain("# Enabled Rudder Skills");
+      expect(capture.prompt).not.toContain("## Skill: ascii-heart");
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      if (previousRudderHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousRudderHome;
+      if (previousRudderInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousRudderInstanceId;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes chat prompts through stdin instead of an attached prompt file", async () => {
+    resetOpenCodeModelsCacheForTests();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-opencode-chat-stdin-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "opencode");
+    const capturePath = path.join(root, "capture.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeOpenCodeCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+
+    try {
+      const result = await execute({
+        runId: "run-opencode-chat-stdin",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "OpenCode Agent",
+          agentRuntimeType: "opencode_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "openai/gpt-4.1-mini",
+          env: {
+            ...clearInheritedGitIdentityEnv,
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          promptTemplate: "{{context.chatPrompt}}",
+        },
+        context: {
+          chatMode: true,
+          chatPrompt: "Chat prompt with final result envelope.",
+        },
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as { argv: string[]; prompt: string; promptFilePath: string };
+      expect(capture.argv).toEqual(expect.arrayContaining(["run", "--format", "json", "--dir", workspace]));
+      expect(capture.argv).not.toContain("Follow the attached Rudder runtime prompt file exactly.");
+      expect(capture.argv).not.toContain("--file");
+      expect(capture.promptFilePath).toBe("");
+      expect(capture.prompt).toContain("Chat prompt with final result envelope.");
+      expect(capture.argv).not.toContain(capture.prompt);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("applies a finite default timeout for chat mode when timeoutSec is unset", async () => {
+    resetOpenCodeModelsCacheForTests();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-opencode-chat-timeout-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "opencode");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeOpenCodeCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+
+    let commandNotes: string[] = [];
+    try {
+      const result = await execute({
+        runId: "run-opencode-chat-timeout",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "OpenCode Agent",
+          agentRuntimeType: "opencode_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "openai/gpt-4.1-mini",
+          timeoutSec: 0,
+          env: {
+            ...clearInheritedGitIdentityEnv,
+          },
+          promptTemplate: "{{context.chatPrompt}}",
+        },
+        context: {
+          chatMode: true,
+          chatPrompt: "Chat prompt with timeout fallback.",
+        },
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+        onMeta: async (meta) => {
+          commandNotes = meta.commandNotes ?? [];
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(commandNotes).toContain(
+        "Applied 60s default timeout for OpenCode chat mode because timeoutSec was unset.",
+      );
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
       await fs.rm(root, { recursive: true, force: true });
     }
   });

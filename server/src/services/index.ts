@@ -23,6 +23,7 @@ export { heartbeatOrchestrator, heartbeatService } from "./heartbeat.js";
 export { notifyHireApproved, type NotifyHireApprovedInput } from "./hire-hook.js";
 export { instanceSettingsService } from "./instance-settings.js";
 export { agentIntegrationService } from "./integrations/agent-integrations.js";
+export { customIntegrationService } from "./integrations/custom-integrations.js";
 export { createFeishuInboundDispatcherDbDeps } from "./integrations/feishu/inbound-dispatcher-db.js";
 export { issueApprovalService } from "./issue-approvals.js";
 export { issueService, type IssueFilters } from "./issues.js";
@@ -30,6 +31,7 @@ export { publishLiveEvent, subscribeCompanyLiveEvents } from "./live-events.js";
 export { messengerService } from "./messenger.js";
 export { operatorProfileService } from "./operator-profile.js";
 export { organizationIntelligenceProfileService } from "./organization-intelligence-profiles.js";
+export { organizationIntelligenceRuntimeChainService } from "./organization-intelligence-runtime-chain.js";
 export { organizationPortabilityFacade, organizationPortabilityService } from "./organization-portability.js";
 export { organizationSkillFacade, organizationSkillService } from "./organization-skills.js";
 export { organizationService } from "./orgs.js";
@@ -39,6 +41,9 @@ export { resourceCatalogService } from "./resource-catalog.js";
 export { secretService } from "./secrets.js";
 export { sidebarBadgeService } from "./sidebar-badges.js";
 export { workProductService } from "./work-products.js";
-export { reconcileWorkspaceBackupArtifactStorage, workspaceBackupService } from "./workspace-backups.js";
+export {
+  WORKSPACE_BACKUP_OFFLINE_INTERVAL_MS,
+  WORKSPACE_BACKUP_RUNNING_INTERVAL_MS, reconcileWorkspaceBackupArtifactStorage, workspaceBackupService
+} from "./workspace-backups.js";
 export { workspaceOperationService } from "./workspace-operations.js";
 export { reconcilePersistedRuntimeServicesOnStartup } from "./workspace-runtime.js";

@@ -50,11 +50,11 @@ jobs:
 
       - name: Validate docs
         working-directory: docs
-        run: PUPPETEER_SKIP_DOWNLOAD=1 pnpm --package=node@20 --package=mint@latest dlx mint validate
+        run: PUPPETEER_SKIP_DOWNLOAD=1 npx -y mint@4.2.637 validate
 
       - name: Export docs
         working-directory: docs
-        run: pnpm --package=node@20 --package=mint@latest dlx mint export --output "$RUNNER_TEMP/rudder-docs.zip"
+        run: npx -y mint@4.2.637 export --output "$RUNNER_TEMP/rudder-docs.zip"
 
       - name: Unpack static export
         run: |
@@ -62,6 +62,32 @@ jobs:
           unzip -q "$RUNNER_TEMP/rudder-docs.zip" -d "$RUNNER_TEMP/rudder-docs-export"
           mkdir -p "$RUNNER_TEMP/rudder-docs-export/.vercel"
           printf '{"orgId":"%s","projectId":"%s"}\n' "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" > "$RUNNER_TEMP/rudder-docs-export/.vercel/project.json"
+          cat > "$RUNNER_TEMP/rudder-docs-export/vercel.json" <<'JSON'
+          {
+            "redirects": [
+              {
+                "source": "/home",
+                "destination": "/",
+                "permanent": true
+              },
+              {
+                "source": "/en",
+                "destination": "/",
+                "permanent": true
+              },
+              {
+                "source": "/en/:path*",
+                "destination": "/:path*",
+                "permanent": true
+              },
+              {
+                "source": "/manifest.json",
+                "destination": "/site.webmanifest",
+                "permanent": true
+              }
+            ]
+          }
+          JSON
 
       - name: Deploy to Vercel preview
         id: deploy

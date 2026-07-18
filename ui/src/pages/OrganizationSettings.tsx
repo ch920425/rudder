@@ -4,10 +4,11 @@ import { Button } from "@/components/ui/button";
 import { useScrollbarActivityRef } from "@/hooks/useScrollbarActivityRef";
 import { useViewedOrganization } from "@/hooks/useViewedOrganization";
 import type { TranslationKey } from "@/i18n/locales/en";
+import { isFeishuBackedConversation } from "@/lib/chat-source";
 import { formatDisplayPath } from "@/lib/display-path";
 import { normalizeIssueLabelName, pickIssueLabelColor } from "@/lib/issue-labels";
 import { invalidateMessengerThreadSummaryQueries } from "@/lib/messenger-query-cache";
-import { applyOrganizationPrefix } from "@/lib/organization-routes";
+import { applyOrganizationPrefix, DEFAULT_ORGANIZATION_HOME_PATH } from "@/lib/organization-routes";
 import { getOrganizationSettingsPath } from "@/lib/organization-settings-path";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import {
@@ -61,7 +62,7 @@ export function OrganizationSettings() {
   const overlayState = preserveSettingsOverlayState(location.state);
   const overlayBackgroundPath = readSettingsOverlayBackgroundPath(location.state)
     ?? readStoredSettingsOverlayBackgroundPath()
-    ?? "/dashboard";
+    ?? DEFAULT_ORGANIZATION_HOME_PATH;
   // General settings local state
   const [organizationName, setOrganizationName] = useState("");
   const [description, setDescription] = useState("");
@@ -369,7 +370,7 @@ export function OrganizationSettings() {
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: viewedOrganization?.name ?? "Organization", href: "/dashboard" },
+      { label: viewedOrganization?.name ?? "Organization", href: DEFAULT_ORGANIZATION_HOME_PATH },
       { label: t("organizationSettings.breadcrumb") },
     ]);
   }, [setBreadcrumbs, t, viewedOrganization?.name]);
@@ -943,17 +944,19 @@ export function OrganizationSettings() {
                             <ArchiveRestore className="mr-1.5 h-3.5 w-3.5" />
                             {t("organizationSettings.chat.archived.restore")}
                           </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="text-muted-foreground hover:text-destructive"
-                            disabled={restoring || deleting}
-                            aria-label={t("organizationSettings.chat.archived.deleteAria", { title: conversation.title })}
-                            onClick={() => void handleDeleteArchivedChat(conversation.id, conversation.title)}
-                          >
-                            <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                            {t("organizationSettings.chat.archived.delete")}
-                          </Button>
+                          {!isFeishuBackedConversation(conversation) ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="text-muted-foreground hover:text-destructive"
+                              disabled={restoring || deleting}
+                              aria-label={t("organizationSettings.chat.archived.deleteAria", { title: conversation.title })}
+                              onClick={() => void handleDeleteArchivedChat(conversation.id, conversation.title)}
+                            >
+                              <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                              {t("organizationSettings.chat.archived.delete")}
+                            </Button>
+                          ) : null}
                         </div>
                       </div>
                     );

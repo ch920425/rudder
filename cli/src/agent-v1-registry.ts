@@ -40,6 +40,24 @@ export interface AgentCliCapabilitiesManifest {
   capabilities: AgentCliCapabilitiesManifestEntry[];
 }
 
+export interface AgentV1McpToolManifestEntry extends AgentCliCapabilitiesManifestEntry {
+  capabilityId: string;
+  name: string;
+  inputSchema: {
+    type: "object";
+    additionalProperties: boolean;
+    properties: Record<string, unknown>;
+  };
+  outputMode: "json";
+}
+
+export interface AgentV1McpToolsManifest {
+  schema: "rudder.agent-mcp-tools/v1";
+  contract: AgentCliCapabilityContract | "all";
+  serverName: "rudder-control-plane";
+  tools: AgentV1McpToolManifestEntry[];
+}
+
 const AGENT_CLI_CAPABILITIES: AgentCliCapability[] = [
   {
     id: "agent.me",
@@ -1065,15 +1083,212 @@ export function buildAgentCliCapabilitiesManifest(
   };
 }
 
+export function agentCliCapabilityIdToMcpToolName(id: string): string {
+  return `rudder_${id.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "")}`;
+}
+
+function mcpString(description: string): Record<string, unknown> {
+  return { type: "string", description };
+}
+
+function mcpBoolean(description: string): Record<string, unknown> {
+  return { type: "boolean", description };
+}
+
+function mcpNumber(description: string): Record<string, unknown> {
+  return { type: "number", description };
+}
+
+function mcpStringArray(description: string): Record<string, unknown> {
+  return { type: "array", items: { type: "string" }, description };
+}
+
+function mcpInputSchemaForCapability(id: string): AgentV1McpToolManifestEntry["inputSchema"] {
+  const properties: Record<string, unknown> = {};
+  const add = (key: string, value: Record<string, unknown>) => {
+    properties[key] = value;
+  };
+
+  if (id.startsWith("issue.")) {
+    add("issue", mcpString("Issue UUID, identifier, or short reference."));
+    add("body", mcpString("Direct Markdown body for issue comments or close-out notes."));
+    add("comment", mcpString("Direct Markdown review, blocker, or completion comment."));
+    add("images", { type: "array", items: { type: "string" }, description: "Local image paths to attach when supported." });
+  }
+  if (id.startsWith("project.")) add("project", mcpString("Project UUID or shortname."));
+  if (id.startsWith("library.file.")) {
+    add("path", mcpString("Library-relative file or directory path."));
+    if (id === "library.file.list") {
+      add("directory", mcpString("Library-relative directory path. Defaults to the run's project Library path when available."));
+    }
+    add("body", mcpString("Direct file content for put operations."));
+  }
+  if (id.startsWith("approval.")) {
+    add("approval", mcpString("Approval UUID or short reference."));
+    add("body", mcpString("Direct Markdown approval comment body."));
+  }
+  if (id.startsWith("skill.")) {
+    add("skill", mcpString("Organization skill id."));
+    add("path", mcpString("Skill package file path, such as SKILL.md."));
+  }
+  if (id.startsWith("automation.")) {
+    add("automation", mcpString("Automation id."));
+    add("trigger", mcpString("Automation trigger id."));
+    add("payload", { type: ["object", "string"], description: "JSON payload object or JSON string." });
+  }
+  if (id.startsWith("chat.")) {
+    add("chat", mcpString("Chat conversation id."));
+    add("body", mcpString("Agent-authored chat message body."));
+  }
+  if (id.startsWith("runs.")) add("run", mcpString("Run id or short run id."));
+  if (id.startsWith("agent.skills.")) {
+    add("selectionRefs", { type: "array", items: { type: "string" }, description: "Skill selection refs." });
+    add("skills", { type: "array", items: { type: "string" }, description: "Skill selection refs alias." });
+    add("desiredSkills", mcpString("Comma-separated desired skill refs for sync."));
+  }
+
+  for (const [key, description] of Object.entries({
+    query: "Search query.",
+    decision: "Structured review decision.",
+    title: "Title.",
+    name: "Name.",
+    description: "Description or summary text.",
+    status: "Status filter or new status.",
+    cursor: "Pagination cursor.",
+    source: "Source path or source label.",
+    kind: "Trigger kind.",
+    label: "Trigger label.",
+    skill: "Skill key, id, or display name.",
+    slug: "Slug.",
+    markdown: "Direct Markdown content.",
+    role: "Agent role.",
+    reportsTo: "Manager or reporting agent reference.",
+    capabilities: "Agent capability summary.",
+    wakeCommentId: "Issue comment id that triggered the wake.",
+    expectedStatuses: "Comma-separated checkout precondition statuses.",
+    after: "Pagination anchor or lower bound.",
+    order: "Sort order.",
+    priority: "Issue or automation priority.",
+    assigneeAgentId: "Target assignee agent id or reference.",
+    projectId: "Project id or reference.",
+    goalId: "Goal id or reference.",
+    parentId: "Parent issue id or reference.",
+    parentIssueId: "Parent issue id or reference.",
+    requestDepth: "Requested issue depth.",
+    billingCode: "Billing code.",
+    hiddenAt: "Hidden timestamp.",
+    archivedAt: "Archived timestamp.",
+    targetDate: "Target date.",
+    color: "Display color.",
+    scope: "Search or visibility scope.",
+    sha: "Git commit SHA.",
+    message: "Commit or status message.",
+    branch: "Git branch name.",
+    repoPath: "Repository path.",
+    workspacePath: "Workspace path.",
+    relatedAgentId: "Agent id used as a filter or related principal.",
+    leadAgentId: "Lead agent id or reference.",
+    approvalId: "Approval id or short approval id alias.",
+    automationId: "Automation id alias.",
+    chatId: "Chat conversation id alias.",
+    commentId: "Issue comment id alias.",
+    skillId: "Skill id alias.",
+    user: "User id, reference, or self.",
+    since: "Activity start timestamp.",
+    until: "Activity end timestamp.",
+    include: "Comma-separated optional data sections.",
+    content: "Direct content alias for body.",
+    roots: "Comma-separated local roots.",
+    projectIds: "Comma-separated project ids.",
+    workspaceIds: "Comma-separated workspace ids.",
+    cronExpression: "Cron expression.",
+    timezone: "Timezone.",
+    signingMode: "Webhook signing mode.",
+    replayWindowSec: "Webhook replay window in seconds.",
+    instructions: "Automation instructions.",
+    outputMode: "Automation output mode.",
+    concurrencyPolicy: "Automation concurrency policy.",
+    catchUpPolicy: "Automation catch-up policy.",
+    triggerId: "Automation trigger id.",
+    idempotencyKey: "Idempotency key.",
+    summary: "Chat summary.",
+    preferredAgentId: "Preferred responding agent id or reference.",
+    issueCreationMode: "Chat issue creation mode.",
+    editUserMessageId: "User message id to edit.",
+    updatedAfter: "Run updated-after timestamp.",
+    runIdPrefix: "Run id prefix filter.",
+    runtime: "Runtime type filter.",
+    issueId: "Issue id filter.",
+    usedSkill: "Used skill filter.",
+    loadedSkill: "Loaded skill filter.",
+    createdBefore: "Created-before timestamp.",
+    evidence: "Skill evidence type.",
+    aroundError: "Transcript error step id.",
+    maxOutputChars: "Maximum output characters.",
+  })) {
+    add(key, mcpString(description));
+  }
+  for (const [key, description] of Object.entries({
+    limit: "Page size or result limit.",
+    count: "Count represented by a report.",
+    turnLimit: "Maximum turns to return.",
+    contextTurns: "Number of context turns.",
+    maxChars: "Maximum characters.",
+    snippetChars: "Maximum snippet characters.",
+  })) {
+    add(key, mcpNumber(description));
+  }
+  for (const [key, description] of Object.entries({
+    selectionRefs: "Skill selection refs.",
+    selections: "Skill selection refs alias.",
+    skills: "Skill selection refs alias.",
+    images: "Local image paths to attach when supported.",
+    goalIds: "Goal ids.",
+  })) {
+    add(key, mcpStringArray(description));
+  }
+  for (const key of ["clearTitle", "clearCapabilities", "clearDescription", "clearReportsTo", "enable", "enabled", "disabled", "reopen", "planMode", "includeTranscript", "includeOutput", "includeOutputs", "notifyOnIssueCreated", "errorsOnly", "chronological", "narrative"]) {
+    add(key, mcpBoolean(`Boolean option ${key}.`));
+  }
+
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties,
+  };
+}
+
+export function buildAgentV1McpToolsManifest(
+  contract: AgentCliCapabilityContract | "all" = "agent-v1",
+): AgentV1McpToolsManifest {
+  const capabilities = buildAgentCliCapabilitiesManifest(contract).capabilities;
+
+  return {
+    schema: "rudder.agent-mcp-tools/v1",
+    contract,
+    serverName: "rudder-control-plane",
+    tools: capabilities.map((entry) => ({
+      ...entry,
+      capabilityId: entry.id,
+      name: agentCliCapabilityIdToMcpToolName(entry.id),
+      inputSchema: mcpInputSchemaForCapability(entry.id),
+      outputMode: "json",
+    })),
+  };
+}
+
 export function renderAgentCliReferenceMarkdown(): string {
   const manifest = buildAgentCliCapabilitiesManifest("agent-v1");
+  const mcpManifest = buildAgentV1McpToolsManifest("agent-v1");
+  const mcpByCapability = new Map(mcpManifest.tools.map((tool) => [tool.capabilityId, tool]));
   const lines: string[] = [
     "# Rudder Agent CLI Reference",
     "",
-    "Stable CLI contract for agents using the bundled `rudder` skill. Prefer these commands over direct `/api` calls.",
+    "Stable compatibility contract for agents using the bundled `rudder` skill. Prefer first-party Rudder MCP tools when the runtime exposes them; use these CLI commands as fallback when MCP is unavailable or a Rudder MCP tool returns a transport/configuration error.",
     "",
     "## Defaults",
     "",
+    "- First-party MCP tools use the stable `rudder_<capability_id>` naming convention, for example `rudder_issue_checkout` for `issue.checkout`.",
     "- All commands support `--json`.",
     "- CLI output renders IDs as short IDs by default; `rudder runs ...` commands accept short run IDs. Add `--full-ids` only when a debugging or compatibility workflow needs raw UUIDs.",
     "- `--org-id` defaults to `RUDDER_ORG_ID` when relevant.",
@@ -1088,13 +1303,14 @@ export function renderAgentCliReferenceMarkdown(): string {
     "",
     "## Agent V1 Commands",
     "",
-    "| Command | Description | Mutating | Org | Agent | Run ID |",
-    "| --- | --- | --- | --- | --- | --- |",
+    "| MCP Tool | CLI Fallback | Description | Mutating | Org | Agent | Run ID |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
   ];
 
   for (const capability of manifest.capabilities) {
+    const tool = mcpByCapability.get(capability.id);
     lines.push(
-      `| \`${capability.command}\` | ${capability.description} | ${capability.mutating ? "yes" : "no"} | ${
+      `| \`${tool?.name ?? agentCliCapabilityIdToMcpToolName(capability.id)}\` | \`${capability.command}\` | ${capability.description} | ${capability.mutating ? "yes" : "no"} | ${
         capability.requiresOrgId ? "required" : "no"
       } | ${capability.requiresAgentId ? "required" : "no"} | ${
         capability.requiresRunId ? "required" : capability.attachesRunIdWhenAvailable ? "attached when available" : "no"
@@ -1130,13 +1346,18 @@ export function renderAgentCliReferenceMarkdown(): string {
     "",
     "If your issue comment cites a screenshot path or visual validation artifact, attach that file with `--image <path>` instead of leaving only the local path in the text.",
     "",
-    "If `RUDDER_WAKE_REASON=issue_passive_followup`, the run is close-out governance for the same issue. Inspect current issue state first, then leave a progress comment, completion, blocker, or explicit handoff.",
+    "If `RUDDER_WAKE_REASON=issue_passive_followup`, the run is issue follow-up for the same issue. Inspect current issue state first, then leave a progress comment, completion, blocker, or explicit handoff.",
     "",
     "## Renderable Library References",
     "",
     "Agents should not hand-write `library-entry://...` URLs. Local trusted agents",
     "should create and update durable project files directly under",
-    "`$RUDDER_PROJECT_LIBRARY_ROOT` with normal filesystem tools. After creating,",
+    "`$RUDDER_PROJECT_LIBRARY_ROOT` with normal filesystem tools when the run has",
+    "project context. When there is no project context, write durable generated",
+    "chat/work artifacts under",
+    "`$RUDDER_ORG_WORKSPACE_ROOT/artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>`",
+    "and reference the Library-relative product path",
+    "`artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>`. After creating,",
     "updating, or reading a durable Library file, use `rudder library file ref` to",
     "get the CLI-returned `markdownLink` for issue comments, review comments,",
     "blocker notes, done comments, and chat replies.",
@@ -1144,6 +1365,11 @@ export function renderAgentCliReferenceMarkdown(): string {
     "```bash",
     "printf '%s\\n' \"<markdown body>\" > \"$RUDDER_PROJECT_LIBRARY_ROOT/<issue>.md\"",
     "result=\"$(rudder library file ref \"$RUDDER_PROJECT_LIBRARY_PATH/<issue>.md\" --json)\"",
+    "printf '%s\\n' \"$result\" | jq -r .markdownLink",
+    "",
+    "mkdir -p \"$RUDDER_ORG_WORKSPACE_ROOT/artifacts/YYYY-MM-DD/<conversation-title>\"",
+    "printf '%s\\n' \"<markdown body>\" > \"$RUDDER_ORG_WORKSPACE_ROOT/artifacts/YYYY-MM-DD/<conversation-title>/<artifact>.md\"",
+    "result=\"$(rudder library file ref \"artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>\" --json)\"",
     "printf '%s\\n' \"$result\" | jq -r .markdownLink",
     "```",
     "",
@@ -1161,13 +1387,17 @@ export function renderAgentCliReferenceMarkdown(): string {
     "Library is unavailable, such as remote or restricted runtimes. `rudder library",
     "file link <path> --json` remains as a compatibility alias for `ref`. The",
     "`ref` path is Library-relative, for example",
-    "`$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>`; do not pass the absolute",
-    "`$RUDDER_PROJECT_LIBRARY_ROOT/...` filesystem path. Posting the returned",
-    "`markdownLink` is the Rudder-visible handoff checkpoint for direct filesystem",
-    "writes. If `$RUDDER_PROJECT_LIBRARY_ROOT` is unset or inaccessible, use",
+    "`$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>` with project context or",
+    "`artifacts/YYYY-MM-DD/<conversation-title>/<relative-file>` without project",
+    "context; do not pass absolute filesystem paths such as",
+    "`$RUDDER_PROJECT_LIBRARY_ROOT/...` or `$RUDDER_ORG_WORKSPACE_ROOT/...`. Posting",
+    "the returned `markdownLink` is the Rudder-visible handoff checkpoint for direct",
+    "filesystem writes. If `$RUDDER_PROJECT_LIBRARY_ROOT` is unset or inaccessible",
+    "but `$RUDDER_PROJECT_LIBRARY_PATH` exists, use",
     "`rudder library file get/put \"$RUDDER_PROJECT_LIBRARY_PATH/<relative-file>\"` as",
-    "the remote or restricted runtime fallback. Treat `library-file://...` as legacy",
-    "weak path syntax and use it only when preserving old content that has no",
+    "the remote or restricted runtime fallback. If there is no project context, use",
+    "the organization artifacts fallback path instead. Treat `library-file://...` as",
+    "legacy weak path syntax and use it only when preserving old content that has no",
     "`libraryEntryId`.",
     "",
     "## Git Identity Policy",

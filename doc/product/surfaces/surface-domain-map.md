@@ -23,7 +23,7 @@ owning domain contract.
   `ROUTING.REVIEWER.001`, `ROUTING.ATTENTION.001`.
 - Comment-triggered assignee/mention/reopen wakes:
   `ROUTING.COMMENT.WAKE.001`.
-- Structured reviewer decisions and close-out governance:
+- Structured reviewer decisions and issue/review follow-up:
   `REVIEW.DECISION.001`, `REVIEW.CLOSEOUT.001`.
 - Run evidence, transcript, usage, and results: `RUN.RESULT.001`.
 - Issue-backed run admission and follow-up: `RUN.ADMISSION.001`.
@@ -39,7 +39,10 @@ owning domain contract.
   `RUN.EXECUTION.001`, `RUN.RESULT.001`.
 - Assigned and reviewable issue attention: `ROUTING.ASSIGNMENT.001`,
   `ROUTING.REVIEWER.001`, `ROUTING.ATTENTION.001`.
-- Integrations tab for Feishu/IM setup: `IM.FEISHU.001`.
+- Integrations tab for Feishu/IM setup, custom agent integrations, built-in
+  Rudder MCP control-plane visibility, and Feishu source badges on chat-origin
+  run details: `IM.FEISHU.001`, `AGENT.CUSTOM.INTEGRATIONS.001`,
+  `AGENT.CONTROL.TOOLS.001`.
 
 ## Issues List
 
@@ -85,8 +88,11 @@ owning domain contract.
 
 - Chat conversation/message lifecycle, attachments, rich references, and
   assistant turns: `CHAT.LIFECYCLE.001`, `RUN.CHAT.AGENT.001`.
-- Messenger thread attention, unread/read state, ordering, groups, pin/archive,
-  and issue/approval/run attention: `MESSENGER.ATTENTION.001`.
+- Messenger thread attention, unread/read state, ordering, pin/archive, and
+  issue/approval/run attention: `MESSENGER.ATTENTION.001`.
+- Messenger custom group membership, grouped-row navigation/read behavior, and
+  group pin priority: `MESSENGER.CUSTOM.GROUPS.001`.
+- Feishu/IM source badges on Feishu-bound chat rows: `IM.FEISHU.001`.
 - Issue comment and issue-thread facts: `ISSUE.COMMENTS.001`,
   `ROUTING.COMMENT.WAKE.001`.
 

@@ -1,15 +1,6 @@
 ---
 name: debug-run-transcript-maintainer
-description: |
-  Debug and analyze Rudder agent run transcripts, run logs, and execution traces. Use this skill whenever the user mentions:
-  - "debug run", "分析 run", "查看 run"
-  - "为什么这个 agent 执行失败", "run 出错了"
-  - "transcript 怎么看", "run 的日志"
-  - a run ID or run ID prefix
-  - "最近 30 个 run", "recent runs", "run 质量", "分析这个 org 最近运行"
-  - agent execution, tool calls, stdout/stderr 调试
-
-  Prefer this skill whenever the user wants to understand what happened during one run or a recent batch of runs, even if they only have a partial run ID, org name, agent/runtime, or timeframe. Do not default to raw SQL first; use Rudder's run-intelligence path first, then fall back only if needed.
+description: "Use when analyzing one Rudder agent run or recent run batches: run IDs, partial IDs, transcripts, run logs, execution traces, runtime failures, finalizer failures, stdout/stderr, run quality, or recent org run behavior."
 ---
 
 # Debug Run Transcript

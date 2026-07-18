@@ -18,6 +18,7 @@ export type {
   AgentSkillTelemetryEvidenceCounts
 } from "./adapter-skills.js";
 export type {
+  AgentControlPlaneIntegrationSummary,
   AgentIntegration,
   AgentIntegrationBindingToken,
   AgentIntegrationChatBinding,
@@ -64,6 +65,14 @@ export type {
   ChatStreamTranscriptTodoItemStatus, ChatTranscriptSummary
 } from "./chat.js";
 export type { CostByAgent, CostByAgentModel, CostByBiller, CostByProject, CostByProviderModel, CostEvent, CostSummary, CostTrendPoint, CostWindowSpendRow } from "./cost.js";
+export type {
+  AgentCustomIntegrationBinding,
+  CustomIntegration,
+  CustomIntegrationSummary,
+  CustomIntegrationTool,
+  CustomIntegrationToolCall,
+  CustomIntegrationToolSummary
+} from "./custom-integration.js";
 export type { DashboardSummary } from "./dashboard.js";
 export type { FinanceByBiller, FinanceByKind, FinanceEvent, FinanceSummary } from "./finance.js";
 export type { Goal, GoalDependencies, GoalDependencyPreview } from "./goal.js";
@@ -119,7 +128,7 @@ export type {
   OrganizationSkillTrustLevel, OrganizationSkillUpdateStatus, OrganizationSkillUsageAgent, OrganizationSkillWorkspaceEditPath
 } from "./organization-skill.js";
 export type {
-  LibraryEntry, Organization, OrganizationLegacyHeartbeatInstructionDeleteResult, OrganizationWorkspace, OrganizationWorkspaceDirectoryCreateRequest, OrganizationWorkspaceEntryMoveRequest,
+  LibraryEntry, Organization, OrganizationLegacyHeartbeatInstructionDeleteResult, OrganizationWorkspace, OrganizationWorkspaceDirectoryCreateRequest, OrganizationWorkspaceEntryCopyRequest, OrganizationWorkspaceEntryMoveRequest,
   OrganizationWorkspaceEntryMutationResult, OrganizationWorkspaceEntryRenameRequest, OrganizationWorkspaceFileCreateRequest, OrganizationWorkspaceFileDetail, OrganizationWorkspaceFileEntry,
   OrganizationWorkspaceFileList, OrganizationWorkspaceFileUpdateRequest, OrganizationWorkspaceRootSource
 } from "./organization.js";

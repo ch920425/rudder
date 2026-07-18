@@ -127,6 +127,7 @@ import { getRunFailureDisplay } from "../lib/run-detail-display";
 import { formatRunDurationLabel, formatRunTimingTitle } from "../lib/run-duration-label";
 import { describeRunReason, runReasonBadgeClassName } from "../lib/run-reason";
 import { skillAnalyticsQueryOptions } from "../lib/skill-analytics-cache";
+import { buildLibrarySkillHref } from "../lib/skill-library-routes";
 import { agentIssuesUrl, agentRouteRef, cn, formatCents, formatDate, formatDateTime, formatTokens, relativeTime } from "../lib/utils";
 import {
   compactSkillText,
@@ -746,43 +747,41 @@ export function AgentDetail() {
         </div>
       </div>
 
-      {!urlRunId && (
-        <Tabs
-          value={activeView}
-          onValueChange={handleDetailTabChange}
-        >
-          <div className="flex items-start justify-between gap-4">
-            <PageTabBar
-              items={[
-                { value: "dashboard", label: "Dashboard" },
-                { value: "configuration", label: "Configuration" },
-                { value: "instructions", label: "Instructions" },
-                { value: "skills", label: "Skills" },
-                { value: "integrations", label: "Integrations" },
-                { value: "runs", label: "Runs" },
-                { value: "issues", label: "Issues" },
-                { value: "budget", label: "Budget" },
-              ]}
-              value={activeView}
-              onValueChange={handleDetailTabChange}
-            />
-            {activeView === "dashboard" ? (
-              <div className="hidden lg:block shrink-0">
-                <DashboardDateRangeControl
-                  preset={datePreset}
-                  customFrom={customFrom}
-                  customTo={customTo}
-                  customOpen={customRangeOpen}
-                  onCustomOpenChange={setCustomRangeOpen}
-                  onPresetSelect={handleDashboardPresetSelect}
-                  onCustomFromChange={setCustomFrom}
-                  onCustomToChange={setCustomTo}
-                />
-              </div>
-            ) : null}
-          </div>
-        </Tabs>
-      )}
+      <Tabs
+        value={activeView}
+        onValueChange={handleDetailTabChange}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <PageTabBar
+            items={[
+              { value: "dashboard", label: "Dashboard" },
+              { value: "configuration", label: "Configuration" },
+              { value: "instructions", label: "Instructions" },
+              { value: "skills", label: "Skills" },
+              { value: "integrations", label: "Integrations" },
+              { value: "runs", label: "Runs" },
+              { value: "issues", label: "Issues" },
+              { value: "budget", label: "Budget" },
+            ]}
+            value={activeView}
+            onValueChange={handleDetailTabChange}
+          />
+          {activeView === "dashboard" ? (
+            <div className="hidden lg:block shrink-0">
+              <DashboardDateRangeControl
+                preset={datePreset}
+                customFrom={customFrom}
+                customTo={customTo}
+                customOpen={customRangeOpen}
+                onCustomOpenChange={setCustomRangeOpen}
+                onPresetSelect={handleDashboardPresetSelect}
+                onCustomFromChange={setCustomFrom}
+                onCustomToChange={setCustomTo}
+              />
+            </div>
+          ) : null}
+        </div>
+      </Tabs>
 
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
       {isPendingApproval && (
@@ -2645,7 +2644,7 @@ function AgentSkillsTab({
             metadataTokens: [skill.sourceLabel]
               .filter((value): value is string => Boolean(value))
               .filter((value) => value !== badgeLabel),
-            linkTo: `/skills/${skill.id}`,
+            linkTo: buildLibrarySkillHref(skill.id),
             workspaceEditPath: skill.workspaceEditPath,
             alwaysEnabled: entry.alwaysEnabled,
             configurable: canManageSkillEntry(entry),

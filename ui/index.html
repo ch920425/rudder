@@ -21,21 +21,59 @@
     <script>
       (() => {
         const key = "rudder.theme";
+        const styleKey = "rudder.designStyle";
+        const defaultDesignStyle = "luma";
+        const baseColorKey = "rudder.baseColor";
+        const accentThemeKey = "rudder.accentTheme";
         const darkThemeColor = "#1f1f1d";
         const lightThemeColor = "#f1f0ef";
+        const darkBaseThemeColors = {
+          neutral: darkThemeColor,
+          stone: "#151412",
+          zinc: "#141416",
+          mauve: "#181316",
+          olive: "#050604",
+          mist: "#101617",
+          taupe: "#1a1411",
+        };
+        const lightBaseThemeColors = {
+          neutral: lightThemeColor,
+          stone: "#f3f1ed",
+          zinc: "#f2f2f4",
+          mauve: "#f4eff3",
+          olive: "#f2f1e7",
+          mist: "#eef3f3",
+          taupe: "#f1ece8",
+        };
+        const baseColors = ["neutral", "stone", "zinc", "mauve", "olive", "mist", "taupe"];
+        const accentThemes = ["neutral", "amber", "blue", "cyan", "emerald", "fuchsia", "green", "indigo", "lime", "orange", "pink"];
+        let theme = "system";
+        let isDark = true;
+        let baseColor = "neutral";
         try {
           const stored = window.localStorage.getItem(key);
+          const storedStyle = window.localStorage.getItem(styleKey);
+          const storedBaseColor = window.localStorage.getItem(baseColorKey);
+          const storedAccentTheme = window.localStorage.getItem(accentThemeKey);
           const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-          const theme = stored === "light" || stored === "dark" || stored === "system" ? stored : "system";
-          const isDark = theme === "system" ? prefersDark : theme === "dark";
+          theme = stored === "light" || stored === "dark" || stored === "system" ? stored : "system";
+          isDark = theme === "system" ? prefersDark : theme === "dark";
+          baseColor = baseColors.includes(storedBaseColor) ? storedBaseColor : "neutral";
+          document.documentElement.dataset.style =
+            storedStyle === "default" || storedStyle === "mira" || storedStyle === "luma" ? storedStyle : defaultDesignStyle;
+          document.documentElement.dataset.baseColor = baseColor;
+          document.documentElement.dataset.themeColor = accentThemes.includes(storedAccentTheme) ? storedAccentTheme : "neutral";
           document.documentElement.classList.toggle("dark", isDark);
           document.documentElement.style.colorScheme = isDark ? "dark" : "light";
           const themeColorMeta = document.querySelector('meta[name="theme-color"]');
           if (themeColorMeta) {
-            themeColorMeta.setAttribute("content", isDark ? darkThemeColor : lightThemeColor);
+            themeColorMeta.setAttribute("content", isDark ? darkBaseThemeColors[baseColor] : lightBaseThemeColors[baseColor]);
           }
         } catch {
           document.documentElement.classList.add("dark");
+          document.documentElement.dataset.style = defaultDesignStyle;
+          document.documentElement.dataset.baseColor = "neutral";
+          document.documentElement.dataset.themeColor = "neutral";
           document.documentElement.style.colorScheme = "dark";
         }
 
@@ -46,7 +84,7 @@
         document.documentElement.classList.toggle("desktop-shell-macos", isMacDesktopShell);
         document.documentElement.style.backgroundColor = isMacDesktopShell
           ? "transparent"
-          : (document.documentElement.classList.contains("dark") ? darkThemeColor : lightThemeColor);
+          : (isDark ? darkBaseThemeColors[baseColor] : lightBaseThemeColors[baseColor]);
         if (isMacDesktopShell && typeof window.desktopShell?.setAppearance === "function") {
           void window.desktopShell.setAppearance(theme);
         }

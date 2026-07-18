@@ -63,13 +63,29 @@ function installMatchMedia(initialDark: boolean) {
 }
 
 function ThemeProbe() {
-  const { theme, resolvedTheme, setTheme } = useTheme();
+  const {
+    theme,
+    resolvedTheme,
+    designStyle,
+    baseColor,
+    accentTheme,
+    setTheme,
+    setDesignStyle,
+    setBaseColor,
+    setAccentTheme,
+  } = useTheme();
   return (
     <div>
       <button type="button" onClick={() => setTheme("light")}>Light</button>
       <button type="button" onClick={() => setTheme("system")}>System</button>
+      <button type="button" onClick={() => setDesignStyle("mira")}>Mira</button>
+      <button type="button" onClick={() => setBaseColor("taupe")}>Taupe</button>
+      <button type="button" onClick={() => setAccentTheme("pink")}>Pink</button>
       <span data-testid="theme">{theme}</span>
       <span data-testid="resolved">{resolvedTheme}</span>
+      <span data-testid="design-style">{designStyle}</span>
+      <span data-testid="base-color">{baseColor}</span>
+      <span data-testid="accent-theme">{accentTheme}</span>
     </div>
   );
 }
@@ -80,6 +96,9 @@ beforeEach(() => {
   installLocalStorage().clear();
   document.documentElement.className = "";
   document.documentElement.removeAttribute("style");
+  delete document.documentElement.dataset.style;
+  delete document.documentElement.dataset.baseColor;
+  delete document.documentElement.dataset.themeColor;
 });
 
 afterEach(() => {
@@ -112,6 +131,27 @@ function renderThemeProvider() {
 }
 
 describe("ThemeProvider desktop shell bridge", () => {
+  it("uses Luma as the design style when no stored preference exists", () => {
+    installMatchMedia(true);
+
+    const container = renderThemeProvider();
+
+    expect(container.querySelector("[data-testid='design-style']")?.textContent).toBe("luma");
+    expect(document.documentElement.dataset.style).toBe("luma");
+    expect(localStorage.getItem("rudder.designStyle")).toBe("luma");
+  });
+
+  it("falls back to Luma when the stored design style is unsupported", () => {
+    installMatchMedia(true);
+    localStorage.setItem("rudder.designStyle", "unsupported");
+
+    const container = renderThemeProvider();
+
+    expect(container.querySelector("[data-testid='design-style']")?.textContent).toBe("luma");
+    expect(document.documentElement.dataset.style).toBe("luma");
+    expect(localStorage.getItem("rudder.designStyle")).toBe("luma");
+  });
+
   it("passes the stored light preference to the desktop shell even when the system is dark", () => {
     installMatchMedia(true);
     localStorage.setItem("rudder.theme", "light");
@@ -146,5 +186,38 @@ describe("ThemeProvider desktop shell bridge", () => {
 
     expect(setAppearance).toHaveBeenLastCalledWith("system");
     expect(document.documentElement.classList.contains("dark")).toBe(true);
+  });
+
+  it("applies and persists the selected appearance choices on the root element", () => {
+    installMatchMedia(true);
+    localStorage.setItem("rudder.theme", "dark");
+    localStorage.setItem("rudder.designStyle", "luma");
+    localStorage.setItem("rudder.baseColor", "taupe");
+    localStorage.setItem("rudder.accentTheme", "pink");
+
+    const container = renderThemeProvider();
+
+    expect(container.querySelector("[data-testid='design-style']")?.textContent).toBe("luma");
+    expect(container.querySelector("[data-testid='base-color']")?.textContent).toBe("taupe");
+    expect(container.querySelector("[data-testid='accent-theme']")?.textContent).toBe("pink");
+    expect(document.documentElement.dataset.style).toBe("luma");
+    expect(document.documentElement.dataset.baseColor).toBe("taupe");
+    expect(document.documentElement.dataset.themeColor).toBe("pink");
+
+    const miraButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Mira");
+    const taupeButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Taupe");
+    const pinkButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Pink");
+    act(() => {
+      miraButton?.click();
+      taupeButton?.click();
+      pinkButton?.click();
+    });
+
+    expect(document.documentElement.dataset.style).toBe("mira");
+    expect(document.documentElement.dataset.baseColor).toBe("taupe");
+    expect(document.documentElement.dataset.themeColor).toBe("pink");
+    expect(localStorage.getItem("rudder.designStyle")).toBe("mira");
+    expect(localStorage.getItem("rudder.baseColor")).toBe("taupe");
+    expect(localStorage.getItem("rudder.accentTheme")).toBe("pink");
   });
 });

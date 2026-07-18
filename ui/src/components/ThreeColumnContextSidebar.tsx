@@ -29,6 +29,7 @@ import { useIssueFollows } from "@/hooks/useIssueFollows";
 import { useScrollbarActivityRef } from "@/hooks/useScrollbarActivityRef";
 import { formatSidebarAgentLabel } from "@/lib/agent-labels";
 import { sidebarAgentStatusTag } from "@/lib/agent-sidebar-status";
+import { isFeishuBackedConversation } from "@/lib/chat-source";
 import { displayChatTitle } from "@/lib/chat-title";
 import { isFollowingIssue } from "@/lib/issue-scope-filters";
 import {
@@ -44,6 +45,7 @@ import {
   resolveRecentIssues,
 } from "@/lib/recent-issues";
 import { Link, useLocation, useNavigate } from "@/lib/router";
+import { SKILLS_LIBRARY_DIRECTORY_HREF } from "@/lib/skill-library-routes";
 import { statusBadge, statusBadgeDefault } from "@/lib/status-colors";
 import { agentUrl, cn, issueUrl, projectRouteRef, relativeTime } from "@/lib/utils";
 import type { Agent, CalendarEventStatus, CalendarSource, Issue } from "@rudderhq/shared";
@@ -63,6 +65,7 @@ import {
   Eye,
   EyeOff,
   History,
+  LayoutDashboard,
   MessageSquare,
   MoreHorizontal,
   Network,
@@ -215,7 +218,7 @@ function resolveContextColumnHeader(relativePath: string): { title: string; desc
   if (/^\/calendar(?:\/|$)/.test(relativePath)) {
     return { title: "Calendar", description: "Sources and filters" };
   }
-  if (/^\/(?:org|projects|library|resources|workspaces|heartbeats|goals|skills|costs|activity)(?:\/|$)/.test(relativePath)) {
+  if (/^\/(?:dashboard|org|projects|library|resources|workspaces|heartbeats|goals|skills|costs|activity)(?:\/|$)/.test(relativePath)) {
     return { title: "Org", description: "Organization surfaces" };
   }
   return { title: "Agents", description: "" };
@@ -749,12 +752,13 @@ export function ThreeColumnContextSidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const relativePath = toOrganizationRelativePath(location.pathname);
+  const searchParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
   const contextHeader = useMemo(() => resolveContextColumnHeader(relativePath), [relativePath]);
   const isMessengerRoute = /^\/messenger(?:\/|$)/.test(relativePath);
   const isCalendarRoute = /^\/(?:dashboard\/calendar|calendar)(?:\/|$)/.test(relativePath);
   const isLinearPluginRoute = /^\/linear(?:\/|$)/.test(relativePath);
   const isIssuesRoute = /^\/issues(?:\/|$)/.test(relativePath) || isLinearPluginRoute;
-  const isOrgWorkspaceRoute = /^\/(?:org|projects|library|resources|heartbeats|workspaces|goals|skills|costs|activity)(?:\/|$)/.test(relativePath);
+  const isOrgWorkspaceRoute = /^\/(?:dashboard|org|projects|library|resources|heartbeats|workspaces|goals|skills|costs|activity)(?:\/|$)/.test(relativePath);
   const isChatRoute = /^\/chat(?:\/|$)/.test(relativePath);
   const isAgentRoute = !isMessengerRoute && !isIssuesRoute && !isCalendarRoute && !isOrgWorkspaceRoute && !isChatRoute;
   const { selectedOrganizationId } = useOrganization();
@@ -808,8 +812,8 @@ export function ThreeColumnContextSidebar() {
     enabled: !!selectedOrganizationId,
   });
   const { data: chats } = useQuery({
-    queryKey: queryKeys.chats.list(selectedOrganizationId ?? "__none__", "active"),
-    queryFn: () => chatsApi.list(selectedOrganizationId!, "active"),
+    queryKey: queryKeys.chats.listPreview(selectedOrganizationId ?? "__none__", "active", 40),
+    queryFn: () => chatsApi.list(selectedOrganizationId!, "active", { limit: 40 }),
     enabled: !!selectedOrganizationId,
   });
   const { data: calendarSources } = useQuery({
@@ -842,8 +846,8 @@ export function ThreeColumnContextSidebar() {
     refetchInterval: 10_000,
   });
   const { data: allIssues } = useQuery({
-    queryKey: queryKeys.issues.list(selectedOrganizationId ?? "__none__"),
-    queryFn: () => issuesApi.list(selectedOrganizationId!),
+    queryKey: queryKeys.issues.listPreview(selectedOrganizationId ?? "__none__", 80),
+    queryFn: () => issuesApi.list(selectedOrganizationId!, { limit: 80 }),
     enabled: !!selectedOrganizationId && isIssuesRoute,
   });
   const {
@@ -1009,10 +1013,22 @@ export function ThreeColumnContextSidebar() {
     return selectedProjectId === project.id || activeProjectRef === routeRef;
   });
   const orgContextItems = [
+    { key: "dashboard", to: "/dashboard", icon: LayoutDashboard, label: "Dashboard", active: /^\/dashboard(?:\/|$)/.test(relativePath) },
     { key: "structure", to: "/org", icon: Network, label: "Structure", active: /^\/org(?:\/|$)/.test(relativePath) },
     { key: "heartbeats", to: "/heartbeats", icon: Clock3, label: "Heartbeats", active: /^\/heartbeats(?:\/|$)/.test(relativePath) },
     { key: "goals", to: "/goals", icon: Target, label: "Goals", active: /^\/goals(?:\/|$)/.test(relativePath) },
-    { key: "skills", to: "/skills", icon: Boxes, label: "Skills", active: /^\/skills(?:\/|$)/.test(relativePath) },
+    {
+      key: "skills",
+      to: SKILLS_LIBRARY_DIRECTORY_HREF,
+      icon: Boxes,
+      label: "Skills",
+      active:
+        /^\/skills(?:\/|$)/.test(relativePath)
+        || (
+          /^\/library(?:\/|$)/.test(relativePath)
+          && (searchParams.get("directory") === "skills" || searchParams.has("skill"))
+        ),
+    },
     { key: "costs", to: "/costs", icon: DollarSign, label: "Costs", active: /^\/costs(?:\/|$)/.test(relativePath) },
     { key: "activity", to: "/activity", icon: History, label: "Activity", active: /^\/activity(?:\/|$)/.test(relativePath) },
   ];
@@ -1646,15 +1662,17 @@ export function ThreeColumnContextSidebar() {
                       </button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="surface-overlay text-foreground">
-                      <DropdownMenuItem
-                        onClick={() => {
-                          setRenamingConversationId(conversation.id);
-                          setRenameDraft(conversation.title);
-                        }}
-                      >
-                        <PencilLine className="h-4 w-4" />
-                        Rename
-                      </DropdownMenuItem>
+                      {!isFeishuBackedConversation(conversation) ? (
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setRenamingConversationId(conversation.id);
+                            setRenameDraft(conversation.title);
+                          }}
+                        >
+                          <PencilLine className="h-4 w-4" />
+                          Rename
+                        </DropdownMenuItem>
+                      ) : null}
                       <DropdownMenuItem
                         onClick={() => {
                           updateConversationUserStateMutation.mutate({
@@ -1670,17 +1688,19 @@ export function ThreeColumnContextSidebar() {
                         <Copy className="h-4 w-4" />
                         Copy chat ID
                       </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() => {
-                          updateConversationMutation.mutate({
-                            chatId: conversation.id,
-                            data: { status: "archived" },
-                          });
-                        }}
-                      >
-                        <Archive className="h-4 w-4" />
-                        Archive
-                      </DropdownMenuItem>
+                      {!isFeishuBackedConversation(conversation) ? (
+                        <DropdownMenuItem
+                          onClick={() => {
+                            updateConversationMutation.mutate({
+                              chatId: conversation.id,
+                              data: { status: "archived" },
+                            });
+                          }}
+                        >
+                          <Archive className="h-4 w-4" />
+                          Archive
+                        </DropdownMenuItem>
+                      ) : null}
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </>
@@ -1755,15 +1775,17 @@ export function ThreeColumnContextSidebar() {
                       </button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="surface-overlay text-foreground">
-                      <DropdownMenuItem
-                        onClick={() => {
-                          setRenamingConversationId(conversation.id);
-                          setRenameDraft(conversation.title);
-                        }}
-                      >
-                        <PencilLine className="h-4 w-4" />
-                        Rename
-                      </DropdownMenuItem>
+                      {!isFeishuBackedConversation(conversation) ? (
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setRenamingConversationId(conversation.id);
+                            setRenameDraft(conversation.title);
+                          }}
+                        >
+                          <PencilLine className="h-4 w-4" />
+                          Rename
+                        </DropdownMenuItem>
+                      ) : null}
                       <DropdownMenuItem
                         onClick={() => {
                           updateConversationUserStateMutation.mutate({
@@ -1779,17 +1801,19 @@ export function ThreeColumnContextSidebar() {
                         <Copy className="h-4 w-4" />
                         Copy chat ID
                       </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() => {
-                          updateConversationMutation.mutate({
-                            chatId: conversation.id,
-                            data: { status: "archived" },
-                          });
-                        }}
-                      >
-                        <Archive className="h-4 w-4" />
-                        Archive
-                      </DropdownMenuItem>
+                      {!isFeishuBackedConversation(conversation) ? (
+                        <DropdownMenuItem
+                          onClick={() => {
+                            updateConversationMutation.mutate({
+                              chatId: conversation.id,
+                              data: { status: "archived" },
+                            });
+                          }}
+                        >
+                          <Archive className="h-4 w-4" />
+                          Archive
+                        </DropdownMenuItem>
+                      ) : null}
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </>

@@ -24,9 +24,24 @@ import {
 } from "./navigation-guard.js";
 import {
   consumePostUpdateReloadMarker,
-  resolvePostUpdateReloadDelayMs
+  resolvePostUpdateReloadDelayMs,
+  type PostUpdateReloadMarker,
 } from "./post-update-reload.js";
 import {
+  resolveDesktopPostgresBinDir,
+  resolvePreferredDesktopPostgresBinDir,
+  RUDDER_POSTGRES_BIN_DIR_ENV,
+} from "./postgres-runtime.js";
+import {
+  markReleaseNotesShown,
+  readReleaseNotes,
+  resolveReleaseNotesPath,
+  resolveReleaseNotesStatePath,
+  shouldShowReleaseNotes,
+  type DesktopReleaseNotes,
+} from "./release-notes.js";
+import {
+  resolveDesktopOrganizationWorkspaceHomeEnv,
   resolveExternalRuntimeServerEntrypoint,
   resolveSharedRudderHomeDir,
 } from "./runtime-cache.js";
@@ -182,6 +197,10 @@ type OpenNotificationSettingsResult = {
   opened: boolean;
   platform: NodeJS.Platform;
 };
+
+type DesktopReleaseNotesResult =
+  | { status: "available"; notes: DesktopReleaseNotes }
+  | { status: "unavailable" | "already-shown" };
 
 function normalizeBooleanEnvFlag(value: string | null | undefined): boolean | null {
   const normalized = value?.trim().toLowerCase();
@@ -345,6 +364,7 @@ let mainWindow: BrowserWindow | null = null;
 let residentTray: Tray | null = null;
 let residentControlsAvailable = false;
 let desktopWindowIcon: Electron.NativeImage | null = null;
+let latestPostUpdateReloadMarker: PostUpdateReloadMarker | null = null;
 let currentThemePreference: DesktopThemePreference = nativeTheme.themeSource;
 let currentAppearance: DesktopAppearance = resolveAppearanceForThemePreference(
   currentThemePreference,
@@ -367,6 +387,7 @@ let startInFlight: Promise<void> | null = null;
 let pendingDesktopNavigationPath: string | null = null;
 let lastKnownAppUrl: string | null = null;
 let rendererRecoveryInFlight = false;
+let externalServerRuntimeCacheDir: string | null = null;
 let deferredUpdatePromptRendererReady = false;
 const pendingDeferredUpdatePrompts = new Map<string, {
   resolve: (decision: DeferredUpdatePromptDecision | null) => void;
@@ -542,6 +563,10 @@ function applyDesktopEnvironment(): LocalEnvProfile {
   });
   process.env.RUDDER_LOCAL_ENV = profile.name;
   process.env.RUDDER_INSTANCE_ID = profile.instanceId;
+  const workspaceHome = resolveDesktopOrganizationWorkspaceHomeEnv(process.env, profile.instanceId);
+  if (workspaceHome) {
+    process.env.RUDDER_ORGANIZATION_WORKSPACE_HOME = workspaceHome;
+  }
   process.env.PORT ??= profile.port;
   process.env.RUDDER_EMBEDDED_POSTGRES_PORT ??= profile.embeddedPostgresPort;
   process.env.RUDDER_DEPLOYMENT_MODE = "local_trusted";
@@ -550,6 +575,14 @@ function applyDesktopEnvironment(): LocalEnvProfile {
   process.env.SERVE_UI = "true";
   process.env.RUDDER_UI_DEV_MIDDLEWARE = "false";
   process.env.RUDDER_OPEN_ON_LISTEN = "false";
+  const postgresBinDir = resolvePreferredDesktopPostgresBinDir({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    externalRuntimeCacheDir: externalServerRuntimeCacheDir,
+  });
+  if (postgresBinDir) {
+    process.env[RUDDER_POSTGRES_BIN_DIR_ENV] = postgresBinDir;
+  }
   return profile;
 }
 
@@ -804,6 +837,7 @@ async function openAppWindow(loadUrl: string): Promise<void> {
 function schedulePostUpdateRendererReloadIfNeeded(): void {
   const marker = consumePostUpdateReloadMarker(app.getPath("userData"));
   if (!marker) return;
+  latestPostUpdateReloadMarker = marker;
 
   const delayMs = resolvePostUpdateReloadDelayMs();
   setTimeout(() => {
@@ -1188,12 +1222,24 @@ async function importServerModule(): Promise<ServerModule> {
       onWarning: (message, error) => console.warn(`[rudder-desktop] ${message}`, error),
     });
     if (externalRuntime) {
+      const previousPostgresBinDir = process.env[RUDDER_POSTGRES_BIN_DIR_ENV];
+      const hasExplicitPostgresBinDir = Boolean(previousPostgresBinDir?.trim());
+      const postgresBinDir = hasExplicitPostgresBinDir ? null : resolveDesktopPostgresBinDir(externalRuntime.cacheDir);
+      if (postgresBinDir) process.env[RUDDER_POSTGRES_BIN_DIR_ENV] = postgresBinDir;
       console.info("[rudder-desktop] loading server runtime from shared cache", {
         entrypoint: externalRuntime.entrypoint,
       });
       try {
-        return await import(pathToFileURL(externalRuntime.entrypoint).href) as ServerModule;
+        const mod = await import(pathToFileURL(externalRuntime.entrypoint).href) as ServerModule;
+        externalServerRuntimeCacheDir = externalRuntime.cacheDir;
+        return mod;
       } catch (error) {
+        if (previousPostgresBinDir === undefined) {
+          delete process.env[RUDDER_POSTGRES_BIN_DIR_ENV];
+        } else {
+          process.env[RUDDER_POSTGRES_BIN_DIR_ENV] = previousPostgresBinDir;
+        }
+        externalServerRuntimeCacheDir = null;
         console.warn("[rudder-desktop] failed to load shared server runtime cache, falling back to bundled runtime", error);
       }
     }
@@ -1242,6 +1288,29 @@ function registerIpc(): void {
   });
   ipcMain.handle("desktop:get-system-permissions", async () => refreshDesktopSystemPermissions());
   ipcMain.handle("desktop:get-app-version", async () => resolveRudderAppVersion());
+  ipcMain.handle("desktop:get-release-notes", async (): Promise<DesktopReleaseNotesResult> => {
+    const version = resolveRudderAppVersion();
+    const statePath = resolveReleaseNotesStatePath(app.getPath("userData"));
+    const updatedAfterInstall = latestPostUpdateReloadMarker?.targetVersion === version;
+    if (!shouldShowReleaseNotes({ statePath, version, updatedAfterInstall })) {
+      return { status: "already-shown" };
+    }
+    const notes = readReleaseNotes({
+      version,
+      releaseNotesPath: resolveReleaseNotesPath({
+        moduleDir: MODULE_DIR,
+        packaged: app.isPackaged,
+        version,
+      }),
+    });
+    return notes ? { status: "available", notes } : { status: "unavailable" };
+  });
+  ipcMain.handle("desktop:mark-release-notes-shown", async (_event, version: string) => {
+    markReleaseNotesShown({
+      version,
+      statePath: resolveReleaseNotesStatePath(app.getPath("userData")),
+    });
+  });
   ipcMain.handle("desktop:open-path", async (_event, targetPath: string) => {
     await shell.openPath(targetPath);
   });

@@ -1,8 +1,15 @@
-import { resolveOrganizationStorageKey, type AgentRuntimeExecutionContext } from "@rudderhq/agent-runtime-utils";
-import { resolveLocalOperatorHome } from "@rudderhq/agent-runtime-utils/server-utils";
+import {
+  RUDDER_MCP_SERVER_NAME,
+  resolveOrganizationStorageKey,
+  type AgentRuntimeExecutionContext,
+  type RudderMcpManagedEnv,
+} from "@rudderhq/agent-runtime-utils";
+import { resolveRudderMcpCliCommand } from "@rudderhq/agent-runtime-utils/rudder-mcp-server";
+import { parseObject, resolveLocalOperatorHome } from "@rudderhq/agent-runtime-utils/server-utils";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const TRUTHY_ENV_RE = /^(1|true|yes|on)$/i;
 const COPIED_SHARED_FILES = ["config.json", "config.toml", "instructions.md"] as const;
@@ -22,7 +29,19 @@ const codexHomeMutationLocks = new Map<string, Promise<void>>();
 
 export type CodexSkillIsolationSurface = {
   disabledSkillPaths: string[];
+  managedMcpServers?: Record<string, Record<string, unknown>>;
 };
+
+export function resolveManagedMcpServers(config: Record<string, unknown>): Record<string, Record<string, unknown>> {
+  const raw = parseObject(config.managedMcpServers);
+  const servers: Record<string, Record<string, unknown>> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    const serverConfig = parseObject(value);
+    if (Object.keys(serverConfig).length === 0) continue;
+    servers[name] = serverConfig;
+  }
+  return servers;
+}
 
 export function resolveTrustedOperatorHome(env: NodeJS.ProcessEnv = process.env): string {
   const home =
@@ -131,11 +150,30 @@ async function ensureParentDir(target: string): Promise<void> {
   await fs.mkdir(path.dirname(target), { recursive: true });
 }
 
-async function ensureSymlink(target: string, source: string): Promise<void> {
+function isRecoverableSharedFileSymlinkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "EPERM" || code === "EACCES";
+}
+
+async function ensureSharedFileReference(
+  target: string,
+  source: string,
+  onLog: AgentRuntimeExecutionContext["onLog"],
+): Promise<void> {
   const existing = await fs.lstat(target).catch(() => null);
   if (!existing) {
     await ensureParentDir(target);
-    await fs.symlink(source, target);
+    try {
+      await fs.symlink(source, target);
+    } catch (err) {
+      if (!isRecoverableSharedFileSymlinkError(err)) throw err;
+      await fs.copyFile(source, target);
+      await onLog(
+        "stdout",
+        `[rudder] Copied shared Codex file "${source}" to "${target}" because this environment cannot create symlinks.\n`,
+      );
+    }
     return;
   }
 
@@ -150,7 +188,16 @@ async function ensureSymlink(target: string, source: string): Promise<void> {
   if (resolvedLinkedPath === source) return;
 
   await fs.unlink(target);
-  await fs.symlink(source, target);
+  try {
+    await fs.symlink(source, target);
+  } catch (err) {
+    if (!isRecoverableSharedFileSymlinkError(err)) throw err;
+    await fs.copyFile(source, target);
+    await onLog(
+      "stdout",
+      `[rudder] Copied shared Codex file "${source}" to "${target}" because this environment cannot create symlinks.\n`,
+    );
+  }
 }
 
 async function ensureCopiedFile(target: string, source: string): Promise<void> {
@@ -191,6 +238,122 @@ function renderDisabledCodexSkillConfigEntries(skillPaths: string[]): string {
       "enabled = false",
     ].join("\n"))
     .join("\n\n");
+}
+
+async function renderRudderMcpCodexConfig(moduleDir: string, managedEnv: RudderMcpManagedEnv = {}): Promise<string> {
+  const server = await resolveRudderMcpCliCommand(moduleDir);
+  const serverEnv = {
+    ...(server.env ?? {}),
+    ...managedEnv,
+  };
+  return [
+    `[mcp_servers.${RUDDER_MCP_SERVER_NAME}]`,
+    `command = ${JSON.stringify(server.command)}`,
+    `args = ${JSON.stringify(server.args)}`,
+    ...(Object.keys(serverEnv).length > 0
+      ? [
+          "",
+          `[mcp_servers.${RUDDER_MCP_SERVER_NAME}.env]`,
+          ...Object.entries(serverEnv).map(([key, value]) => `${key} = ${JSON.stringify(value)}`),
+        ]
+      : []),
+  ].join("\n");
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidManagedMcpServerName(name: string): boolean {
+  return /^[A-Za-z0-9_-]+$/.test(name);
+}
+
+function renderTomlScalar(value: unknown): string | null {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (Array.isArray(value)) {
+    const rendered = value.map(renderTomlScalar);
+    if (rendered.some((entry) => entry === null)) return null;
+    return `[${rendered.join(", ")}]`;
+  }
+  return null;
+}
+
+type RenderedManagedMcpServers = {
+  content: string;
+  /** Names of servers actually written to the config, after filtering. */
+  renderedNames: string[];
+  /** Names dropped for being reserved, invalid, or rendering to an empty table. */
+  droppedNames: string[];
+};
+
+function renderManagedCodexMcpServersConfigEntries(
+  servers: Record<string, Record<string, unknown>> | undefined,
+): RenderedManagedMcpServers {
+  if (!servers) return { content: "", renderedNames: [], droppedNames: [] };
+
+  const droppedNames: string[] = [];
+  // Dedupe on the trimmed name so two keys that trim to the same table
+  // (e.g. "exa" and "exa ") cannot emit a duplicate [mcp_servers.exa] table,
+  // which the TOML parser rejects. First trimmed occurrence wins.
+  const byName = new Map<string, Record<string, unknown>>();
+  for (const [rawName, config] of Object.entries(servers)) {
+    const name = rawName.trim();
+    // The first-party Rudder MCP server is always injected separately; a managed
+    // entry with the same name would emit a duplicate TOML table and break the config.
+    if (name.length === 0 || name === RUDDER_MCP_SERVER_NAME || !isValidManagedMcpServerName(name) || !isPlainRecord(config)) {
+      if (name.length > 0) droppedNames.push(name);
+      continue;
+    }
+    if (!byName.has(name)) byName.set(name, config);
+  }
+
+  const normalizedEntries = [...byName.entries()].sort(([left], [right]) => left.localeCompare(right));
+
+  const sections: string[] = [];
+  const renderedNames: string[] = [];
+  for (const [name, config] of normalizedEntries) {
+    const scalarLines: string[] = [];
+    const nestedSections: string[] = [];
+    for (const [key, value] of Object.entries(config).sort(([left], [right]) => left.localeCompare(right))) {
+      if (!isValidManagedMcpServerName(key)) continue;
+      const renderedScalar = renderTomlScalar(value);
+      if (renderedScalar !== null) {
+        scalarLines.push(`${key} = ${renderedScalar}`);
+        continue;
+      }
+      if (!isPlainRecord(value)) continue;
+      const nestedLines = Object.entries(value)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([nestedKey, nestedValue]) => {
+          if (!isValidManagedMcpServerName(nestedKey)) return null;
+          const renderedNestedValue = renderTomlScalar(nestedValue);
+          return renderedNestedValue === null ? null : `${nestedKey} = ${renderedNestedValue}`;
+        })
+        .filter((line): line is string => Boolean(line));
+      if (nestedLines.length === 0) continue;
+      nestedSections.push([
+        `[mcp_servers.${name}.${key}]`,
+        ...nestedLines,
+      ].join("\n"));
+    }
+    // A server whose keys all filtered out would render as a bare
+    // [mcp_servers.<name>] header with no command/url, which Codex rejects.
+    // Drop it instead of emitting an invalid table.
+    if (scalarLines.length === 0 && nestedSections.length === 0) {
+      droppedNames.push(name);
+      continue;
+    }
+    renderedNames.push(name);
+    sections.push([
+      `[mcp_servers.${name}]`,
+      ...scalarLines,
+      ...(nestedSections.length > 0 ? ["", ...nestedSections] : []),
+    ].join("\n"));
+  }
+
+  return { content: sections.join("\n\n"), renderedNames, droppedNames };
 }
 
 function sanitizeCodexConfigToml(content: string): {
@@ -474,10 +637,18 @@ async function syncManagedCodexConfigToml(
   source: string,
   onLog: AgentRuntimeExecutionContext["onLog"],
   isolationSurface: CodexSkillIsolationSurface = { disabledSkillPaths: [] },
+  moduleDir: string = path.dirname(fileURLToPath(import.meta.url)),
+  mcpEnv: RudderMcpManagedEnv = {},
 ): Promise<void> {
   const existingTarget = await fs.lstat(target).catch(() => null);
-  const sourceContent = await fs.readFile(source, "utf8").catch(() => "");
-  const rawContent = existingTarget ? await fs.readFile(target, "utf8") : sourceContent;
+  const existingTargetContent = existingTarget ? await fs.readFile(target, "utf8") : null;
+  const sourceExists = await pathExists(source);
+  // The managed home is derived from the operator's current Codex config; do not preserve stale provider/auth settings.
+  const rawContent = sourceExists
+    ? await fs.readFile(source, "utf8")
+    : existingTargetContent !== null
+      ? existingTargetContent
+      : "";
   const withoutLegacyMarkers = rawContent
     .split(/\r?\n/)
     .filter((line) => !LEGACY_RUDDER_MANAGED_SKILLS_MARKERS.has(line.trim()))
@@ -487,10 +658,11 @@ async function syncManagedCodexConfigToml(
   const pluginsDisabled = ensureCodexPluginsDisabled(bundledSkillsDisabled.content);
   const baseContent = pluginsDisabled.content.replace(/\s+$/u, "");
   const disabledSkillConfigEntries = renderDisabledCodexSkillConfigEntries(isolationSurface.disabledSkillPaths);
-  const mergedContent = [baseContent, disabledSkillConfigEntries].filter((part) => part.length > 0).join("\n\n");
+  const managedMcp = renderManagedCodexMcpServersConfigEntries(isolationSurface.managedMcpServers);
+  const mergedContent = [baseContent, await renderRudderMcpCodexConfig(moduleDir, mcpEnv), managedMcp.content, disabledSkillConfigEntries].filter((part) => part.length > 0).join("\n\n");
   const nextContent = mergedContent.length > 0 ? `${mergedContent}\n` : "";
 
-  if (!existingTarget || nextContent !== rawContent) {
+  if (existingTargetContent === null || nextContent !== existingTargetContent) {
     await ensureParentDir(target);
     await fs.writeFile(target, nextContent, "utf8");
   }
@@ -543,6 +715,19 @@ async function syncManagedCodexConfigToml(
       `[rudder] Disabled ${isolationSurface.disabledSkillPaths.length} external Codex skill path${isolationSurface.disabledSkillPaths.length === 1 ? "" : "s"} in ${target} to keep runtime skills controlled by Rudder.\n`,
     );
   }
+
+  if (managedMcp.renderedNames.length > 0) {
+    await onLog(
+      "stdout",
+      `[rudder] Enabled ${managedMcp.renderedNames.length} managed Codex MCP server${managedMcp.renderedNames.length === 1 ? "" : "s"} in ${target}.\n`,
+    );
+  }
+  if (managedMcp.droppedNames.length > 0) {
+    await onLog(
+      "stderr",
+      `[rudder] Skipped ${managedMcp.droppedNames.length} managed Codex MCP server entr${managedMcp.droppedNames.length === 1 ? "y" : "ies"} with invalid, reserved, or empty configuration: ${managedMcp.droppedNames.join(", ")}\n`,
+    );
+  }
 }
 
 async function pruneManagedCodexPluginSurface(
@@ -580,6 +765,8 @@ export async function prepareManagedCodexHome(
   orgId?: string,
   agentId?: string,
   isolationSurface: CodexSkillIsolationSurface = { disabledSkillPaths: [] },
+  moduleDir: string = path.dirname(fileURLToPath(import.meta.url)),
+  mcpEnv: RudderMcpManagedEnv = {},
 ): Promise<string> {
   const targetHome = resolveManagedCodexHomeDir(env, orgId, agentId);
 
@@ -593,14 +780,14 @@ export async function prepareManagedCodexHome(
     for (const name of SYMLINKED_SHARED_FILES) {
       const source = path.join(sourceHome, name);
       if (!(await pathExists(source))) continue;
-      await ensureSymlink(path.join(targetHome, name), source);
+      await ensureSharedFileReference(path.join(targetHome, name), source, onLog);
     }
 
     for (const name of COPIED_SHARED_FILES) {
       const source = path.join(sourceHome, name);
       if (!(await pathExists(source))) continue;
       if (name === "config.toml") {
-        await syncManagedCodexConfigToml(path.join(targetHome, name), source, onLog, isolationSurface);
+        await syncManagedCodexConfigToml(path.join(targetHome, name), source, onLog, isolationSurface, moduleDir, mcpEnv);
         continue;
       }
       await ensureCopiedFile(path.join(targetHome, name), source);
@@ -683,12 +870,14 @@ export async function realizeManagedCodexSkillEntries(
   skillSources: string[],
   onLog: AgentRuntimeExecutionContext["onLog"],
   isolationSurface: CodexSkillIsolationSurface = { disabledSkillPaths: [] },
+  moduleDir: string = path.dirname(fileURLToPath(import.meta.url)),
+  mcpEnv: RudderMcpManagedEnv = {},
 ): Promise<void> {
   await withCodexHomeMutationLock(codexHome, async () => {
     const sourceHome = resolveSharedCodexHomeDir(env);
     const sourceConfig = path.join(sourceHome, "config.toml");
     const targetConfig = path.join(codexHome, "config.toml");
-    await syncManagedCodexConfigToml(targetConfig, sourceConfig, onLog, isolationSurface);
+    await syncManagedCodexConfigToml(targetConfig, sourceConfig, onLog, isolationSurface, moduleDir, mcpEnv);
     await syncManagedCodexSkillsHome(codexHome, skillSources, onLog);
   });
 }

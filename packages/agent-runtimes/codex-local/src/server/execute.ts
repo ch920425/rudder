@@ -1,4 +1,10 @@
-import { inferOpenAiCompatibleBiller, type AgentRuntimeExecutionContext, type AgentRuntimeExecutionResult } from "@rudderhq/agent-runtime-utils";
+import {
+  inferOpenAiCompatibleBiller,
+  pickRudderMcpManagedEnv,
+  rudderMcpRuntimeMetadata,
+  type AgentRuntimeExecutionContext,
+  type AgentRuntimeExecutionResult,
+} from "@rudderhq/agent-runtime-utils";
 import { applyGitCredentialHelperPolicyEnv, applyGitIdentityPreparationEnv, ensureGitIdentityFileConfig } from "@rudderhq/agent-runtime-utils/git-identity";
 import {
   asBoolean,
@@ -31,6 +37,7 @@ import {
   prepareManagedCodexHome,
   realizeManagedCodexSkillEntries,
   resolveManagedCodexHomeDir,
+  resolveManagedMcpServers,
   resolveTrustedOperatorHome,
 } from "./codex-home.js";
 import { estimateCodexCostUsd } from "./cost.js";
@@ -43,6 +50,7 @@ const CODEX_BENIGN_STDERR_RES = [
   /^\d{4}-\d{2}-\d{2}T[^\s]+\s+WARN\s+codex_core::shell_snapshot:\s+Failed to delete shell snapshot at\s+".+?\.tmp-\d+":\s+Os\s+\{\s+code:\s*2,\s+kind:\s*NotFound,\s+message:\s*"No such file or directory"\s+\}$/i,
   /^\d{4}-\d{2}-\d{2}T[^\s]+\s+WARN\s+codex_protocol::openai_models:\s+Model personality requested but model_messages is missing, falling back to base instructions\.\s+model=\S+\s+personality=\S+$/i,
   /^\d{4}-\d{2}-\d{2}T[^\s]+\s+ERROR\s+codex_core::models_manager::manager:\s+failed to refresh available models:\s+timeout waiting for child process to exit$/i,
+  /^\d{4}-\d{2}-\d{2}T[^\s]+\s+WARN\s+codex_rmcp_client::stdio_server_launcher:\s+Failed to kill MCP process group for server rudder-control-plane:\s+No such process\s+\(os error 3\)$/i,
   /^\d{4}-\d{2}-\d{2}T[^\s]+\s+ERROR\s+codex_memories_write::phase2:\s+Phase 2 no changes$/i,
 ] as const;
 const CODEX_ANALYTICS_FORBIDDEN_HTML_START_RE =
@@ -150,6 +158,24 @@ function runtimeImagePaths(media: AgentRuntimeExecutionContext["media"]): string
     .filter((value) => value.trim().length > 0);
 }
 
+function renderCodexRudderSkillBoundaryPrompt(
+  loadedSkills: Array<{ key: string; runtimeName?: string | null; name?: string | null }>,
+): string {
+  const skillLines = loadedSkills.length > 0
+    ? loadedSkills.map((entry) => `- ${entry.runtimeName ?? entry.key}`)
+    : ["- None. No optional Rudder skills are enabled for this run."];
+
+  return [
+    "# Enabled Rudder Skills",
+    "",
+    "Rudder is the source of truth for runtime skill enablement.",
+    "Only skills listed in this section are enabled by Rudder for this run. Codex built-in/provider-native skills, repo instructions, host-global skills, and the current Codex client session may expose other capabilities, but they are not Rudder-enabled skills and must not be described as this agent's Rudder skills unless listed here.",
+    "When the user asks what skills are enabled, loaded, available, or what skills you have in Rudder, answer with only the runtime skill names listed in this section. Use a plain newline-separated list. Do not use prose, bullets, Markdown, code spans, explanations, prefixes, or suffixes. If exactly one skill is listed, answer exactly that runtime skill name and nothing else. Do not list, summarize, or explain provider-native Codex skills, repo instructions, host-global skills, or current-session capabilities in that answer.",
+    "",
+    ...skillLines,
+  ].join("\n");
+}
+
 function hasNonEmptyEnvValue(env: Record<string, string>, key: string): boolean {
   const raw = env[key];
   return typeof raw === "string" && raw.trim().length > 0;
@@ -181,6 +207,32 @@ function envStrings(envConfig: Record<string, unknown>): Record<string, string> 
       (entry): entry is [string, string] => typeof entry[1] === "string",
     ),
   );
+}
+
+async function pruneProviderManagedMemoryState(codexHome: string, onLog: AgentRuntimeExecutionContext["onLog"]): Promise<void> {
+  const candidateHomes = new Set([codexHome]);
+  const parentDir = path.dirname(codexHome);
+  if (path.basename(parentDir) === "agents") {
+    candidateHomes.add(path.dirname(parentDir));
+  }
+
+  for (const home of candidateHomes) {
+    const memoriesDir = path.join(home, "memories");
+    if (!(await fs.access(memoriesDir).then(() => true).catch(() => false))) continue;
+
+    try {
+      await fs.rm(memoriesDir, { recursive: true, force: true });
+      await onLog(
+        "stdout",
+        `[rudder] Pruned provider-managed Codex memory state from ${memoriesDir}; Rudder controls agent memory separately.\n`,
+      );
+    } catch (err) {
+      await onLog(
+        "stderr",
+        `[rudder] Failed to prune provider-managed Codex memory state from ${memoriesDir}: ${err instanceof Error ? err.message : String(err)}\n`,
+      ).catch(() => {});
+    }
+  }
 }
 
 function resolveFallbackAgentHome(effectiveCodexHome: string, agentId: string): string {
@@ -268,12 +320,14 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     path.join(sharedCodexHome, "skills"),
     path.join(cwd, ".agents", "skills"),
   ]);
+  const managedMcpServers = resolveManagedMcpServers(config);
   const preparedManagedCodexHome = await prepareManagedCodexHome(
     codexTargetEnv,
     onLog,
     agent.orgId,
     agent.id,
-    { disabledSkillPaths: externalCodexSkillPaths },
+    { disabledSkillPaths: externalCodexSkillPaths, managedMcpServers },
+    __moduleDir,
   );
   const defaultCodexHome = resolveManagedCodexHomeDir(codexTargetEnv, agent.orgId, agent.id);
   const effectiveCodexHome = preparedManagedCodexHome ?? defaultCodexHome;
@@ -303,16 +357,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     name: entry.name ?? null,
     description: entry.description ?? null,
   }));
-  await realizeManagedCodexSkillEntries(
-    {
-      ...codexTargetEnv,
-      CODEX_HOME: sharedCodexHome,
-    },
-    effectiveCodexHome,
-    selectedCodexSkillEntries.map((entry) => entry.source),
-    onLog,
-    { disabledSkillPaths: externalCodexSkillPaths },
-  );
+  const skillBoundaryPrompt = renderCodexRudderSkillBoundaryPrompt(loadedSkills);
   const hasExplicitApiKey =
     typeof envConfig.RUDDER_API_KEY === "string" && envConfig.RUDDER_API_KEY.trim().length > 0;
   const env: Record<string, string> = { ...buildRudderEnv(agent) };
@@ -432,6 +477,18 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   if (!hasExplicitApiKey && authToken) {
     env.RUDDER_API_KEY = authToken;
   }
+  await realizeManagedCodexSkillEntries(
+    {
+      ...codexTargetEnv,
+      CODEX_HOME: sharedCodexHome,
+    },
+    effectiveCodexHome,
+    selectedCodexSkillEntries.map((entry) => entry.source),
+    onLog,
+    { disabledSkillPaths: externalCodexSkillPaths, managedMcpServers },
+    __moduleDir,
+    pickRudderMcpManagedEnv(env),
+  );
   applyGitIdentityPreparationEnv(env, preparedGitIdentity);
   applyGitCredentialHelperPolicyEnv(env);
   const effectiveEnv = Object.fromEntries(
@@ -489,9 +546,11 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
       ? `Attached ${imagePaths.length} image attachment${imagePaths.length === 1 ? "" : "s"} to the initial Codex prompt via --image.`
       : null;
   const commandNotes = (() => {
+    const rudderMcpNote = "Configured first-party Rudder MCP tools for Codex.";
     if (!instructionsFilePath) {
       return [
         ...loadedInstructions.commandNotes,
+        rudderMcpNote,
         "Prepended Rudder operating contract to stdin prompt.",
         ...(imageAttachmentNote ? [imageAttachmentNote] : []),
         repoAgentsNote,
@@ -500,6 +559,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     if (instructionsPrefix.length > 0) {
       return [
         ...loadedInstructions.commandNotes,
+        rudderMcpNote,
         `Prepended instructions + path directive to stdin prompt (relative references from ${instructionsDir}).`,
         ...(imageAttachmentNote ? [imageAttachmentNote] : []),
         repoAgentsNote,
@@ -507,6 +567,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     }
     return [
       ...loadedInstructions.commandNotes,
+      rudderMcpNote,
       ...(imageAttachmentNote ? [imageAttachmentNote] : []),
       repoAgentsNote,
     ];
@@ -560,6 +621,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   const sessionHandoffNote = asString(context.rudderSessionHandoffMarkdown, "").trim();
   const prompt = joinPromptSections([
     instructionsPrefix,
+    skillBoundaryPrompt,
     renderedBootstrapPrompt,
     sessionHandoffNote,
     renderedPrompt,
@@ -567,6 +629,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   const promptMetrics = {
     promptChars: prompt.length,
     ...loadedInstructions.metrics,
+    skillBoundaryPromptChars: skillBoundaryPrompt.length,
     bootstrapPromptChars: renderedBootstrapPrompt.length,
     sessionHandoffChars: sessionHandoffNote.length,
     heartbeatPromptChars: renderedPrompt.length,
@@ -609,6 +672,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
         promptMetrics,
         loadedSkills,
         realizedSkills: loadedSkills,
+        rudderMcp: rudderMcpRuntimeMetadata(),
         context,
       });
     }
@@ -722,20 +786,24 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     };
   };
 
-  const initial = await runAttempt(sessionId);
-  if (
-    sessionId &&
-    !initial.proc.timedOut &&
-    (initial.proc.exitCode ?? 0) !== 0 &&
-    isCodexUnknownSessionError(initial.proc.stdout, initial.rawStderr)
-  ) {
-    await onLog(
-      "stdout",
-      `[rudder] Codex resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
-    );
-    const retry = await runAttempt(null);
-    return toResult(retry, true);
-  }
+  try {
+    const initial = await runAttempt(sessionId);
+    if (
+      sessionId &&
+      !initial.proc.timedOut &&
+      (initial.proc.exitCode ?? 0) !== 0 &&
+      isCodexUnknownSessionError(initial.proc.stdout, initial.rawStderr)
+    ) {
+      await onLog(
+        "stdout",
+        `[rudder] Codex resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
+      );
+      const retry = await runAttempt(null);
+      return toResult(retry, true);
+    }
 
-  return toResult(initial);
+    return toResult(initial);
+  } finally {
+    await pruneProviderManagedMemoryState(effectiveCodexHome, onLog);
+  }
 }

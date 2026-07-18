@@ -41,10 +41,16 @@ edit_policy: user_confirmed_only
 
 - `CHAT.LIFECYCLE.001`: chat is an intake/lightweight run surface with durable
   messages and references.
+- `CHAT.TITLE.GENERATION.001`: chat titles use a first-user-message fallback
+  plus organization Fast Intelligence generation/regeneration without blocking
+  replies or overwriting explicit operator names.
 - `CHAT.RICH.REFERENCE.RENDERING.001`: markdown rich-reference tokens keep
   consistent labels, icon rhythm, baseline alignment, and truncation behavior
   across composers and read-only rendered markdown.
 - `MESSENGER.ATTENTION.001`: Messenger aggregates chat, issue, approval, and
   run attention without becoming the source of every domain rule.
+- `MESSENGER.CUSTOM.GROUPS.001`: Messenger custom groups organize chat, issue,
+  approval, and synthetic attention rows while preserving each row's native
+  navigation, read state, attention semantics, and pin ordering.
 - `IM.FEISHU.001`: Feishu inbound/outbound integration bridges external chat
   into Rudder Messenger, issue, and run records.

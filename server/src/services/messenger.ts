@@ -269,6 +269,7 @@ type ChatSummarySource = Pick<
   | "routedAgentId"
 > & {
   chatRuntime?: { runtimeAgentId?: string | null } | null;
+  sourceMetadata?: Record<string, unknown> | null;
 };
 type ChatMessageRow = Awaited<ReturnType<ReturnType<typeof chatService>["listMessages"]>>[number];
 type HeartbeatRunRow = typeof heartbeatRuns.$inferSelect;
@@ -285,6 +286,8 @@ type FailedRunRow = {
   agentId: string;
   status: string;
   error: string | null;
+  errorCode: string | null;
+  resultJson: Record<string, unknown> | null;
   stderrExcerpt: string | null;
   stdoutExcerpt: string | null;
   contextSnapshot: Record<string, unknown> | null;
@@ -677,6 +680,7 @@ function chatSummary(conversation: ChatSummarySource): MessengerThreadSummary {
       routedAgentId: conversation.routedAgentId,
       runtimeAgentId: conversation.chatRuntime?.runtimeAgentId ?? null,
       latestUserMessagePreview: conversation.latestUserMessagePreview,
+      ...(conversation.sourceMetadata ?? {}),
     },
   };
 }
@@ -887,14 +891,15 @@ function approvalCard(
 }
 
 function failedRunCard(run: FailedRunRow, agentName: string | null): MessengerHeartbeatRunThreadItem {
+  const summary = failedRunUserSummary(run);
   return {
     id: run.id,
     threadKey: "failed-runs",
     kind: "failed-runs",
     title: agentName ? `${agentName} · Failed run` : "Failed run",
     subtitle: run.status.replaceAll("_", " "),
-    body: FAILED_RUN_USER_SUMMARY,
-    preview: FAILED_RUN_USER_SUMMARY,
+    body: summary,
+    preview: summary,
     href: `/agents/${run.agentId}/runs/${run.id}`,
     latestActivityAt: run.updatedAt ?? run.createdAt,
     actions: [
@@ -909,6 +914,14 @@ function failedRunCard(run: FailedRunRow, agentName: string | null): MessengerHe
     },
     run: run as HeartbeatRun,
   };
+}
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function failedRunUserSummary(run: Pick<FailedRunRow, "resultJson">): string {
+  return readNonEmptyString(run.resultJson?.userMessage) ?? FAILED_RUN_USER_SUMMARY;
 }
 
 function budgetCard(incident: BudgetIncidentRow): MessengerBudgetThreadItem {
@@ -1105,6 +1118,29 @@ export function messengerService(db: Db) {
     if (!summary) {
       throw notFound("Messenger thread not found");
     }
+  }
+
+  async function listThreadTitles(orgId: string, userId: string, threadKeys: string[]) {
+    const titles: string[] = [];
+    for (const threadKey of [...new Set(threadKeys)]) {
+      const summary = await findMessengerThreadSummary(orgId, userId, threadKey);
+      if (summary?.title) titles.push(summary.title);
+    }
+    return titles;
+  }
+
+  async function listCustomGroupThreadTitles(orgId: string, userId: string, groupId: string) {
+    await getCustomGroupOrThrow(orgId, userId, groupId);
+    const entries = await db
+      .select({ threadKey: messengerCustomGroupEntries.threadKey })
+      .from(messengerCustomGroupEntries)
+      .where(and(
+        eq(messengerCustomGroupEntries.orgId, orgId),
+        eq(messengerCustomGroupEntries.userId, userId),
+        eq(messengerCustomGroupEntries.groupId, groupId),
+      ))
+      .orderBy(asc(messengerCustomGroupEntries.sortOrder), asc(messengerCustomGroupEntries.createdAt));
+    return listThreadTitles(orgId, userId, entries.map((entry) => entry.threadKey));
   }
 
   async function listCustomGroups(orgId: string, userId: string): Promise<MessengerCustomGroupsResponse> {
@@ -1760,6 +1796,15 @@ export function messengerService(db: Db) {
     return normalizeDate(rows[0]?.latestActivityAt ?? null);
   }
 
+  async function loadLatestIssueAttentionAtById(orgId: string, userId: string, issueId: string) {
+    const rows = (await db.execute(sql<{ latestActivityAt: Date | null }>`
+      select max("attentionActivityAt") as "latestActivityAt"
+      from (${issueEntryRowsQuery(orgId, userId, sql`where id = ${issueId} limit 1`)}) issue_entry_stats
+      where "attentionActivityAt" is not null
+    `)) as Array<{ latestActivityAt: Date | null }>;
+    return normalizeDate(rows[0]?.latestActivityAt ?? null);
+  }
+
   async function loadLatestIssueDisplayEntry(orgId: string, userId: string) {
     const rows = (await db.execute(issueEntryRowsQuery(
       orgId,
@@ -2124,6 +2169,8 @@ export function messengerService(db: Db) {
           agentId: heartbeatRuns.agentId,
           status: heartbeatRuns.status,
           error: heartbeatRuns.error,
+          errorCode: heartbeatRuns.errorCode,
+          resultJson: heartbeatRuns.resultJson,
           stderrExcerpt: heartbeatRuns.stderrExcerpt,
           stdoutExcerpt: heartbeatRuns.stdoutExcerpt,
           contextSnapshot: heartbeatRuns.contextSnapshot,
@@ -2193,6 +2240,8 @@ export function messengerService(db: Db) {
       db
         .select({
           error: heartbeatRuns.error,
+          errorCode: heartbeatRuns.errorCode,
+          resultJson: heartbeatRuns.resultJson,
           stderrExcerpt: heartbeatRuns.stderrExcerpt,
         })
         .from(heartbeatRuns)
@@ -2223,7 +2272,7 @@ export function messengerService(db: Db) {
         unreadCount,
         lastReadAt,
         "No failed runs yet",
-        latestRun ? FAILED_RUN_USER_SUMMARY : null,
+        latestRun ? failedRunUserSummary(latestRun) : null,
       ),
     };
   }
@@ -2539,16 +2588,15 @@ export function messengerService(db: Db) {
       return { lastReadAt: state.lastReadAt } as ThreadReadState;
     }
 
+    const now = new Date();
+    let effectiveReadAt = readAt;
     if (threadKey.startsWith("issue:")) {
       const issueId = threadKey.slice("issue:".length);
       if (!await canUseIssueThread(orgId, userId, issueId)) return null;
+      effectiveReadAt = maxDate(readAt, await loadLatestIssueAttentionAtById(orgId, userId, issueId)) ?? readAt;
+    } else if (threadKey === "issues") {
+      effectiveReadAt = maxDate(readAt, await loadLatestIssueAttentionAt(orgId, userId)) ?? readAt;
     }
-
-    const now = new Date();
-    const effectiveReadAt =
-      threadKey === "issues"
-        ? maxDate(readAt, await loadLatestIssueAttentionAt(orgId, userId)) ?? readAt
-        : readAt;
     const [row] = await db
       .insert(messengerThreadUserStates)
       .values({
@@ -2573,6 +2621,27 @@ export function messengerService(db: Db) {
     return row ? ({ lastReadAt: row.lastReadAt } as ThreadReadState) : null;
   }
 
+  async function dismissUnreadThreads(orgId: string, userId: string) {
+    const summaries = await listThreadSummaries(orgId, userId);
+    const unreadSummaries = summaries.filter((summary) => summary.unreadCount > 0);
+    const dismissedThreadKeys: string[] = [];
+
+    for (const summary of unreadSummaries) {
+      const state = await markThreadRead(
+        orgId,
+        userId,
+        summary.threadKey,
+        normalizeDate(summary.latestActivityAt) ?? new Date(),
+      );
+      if (state) dismissedThreadKeys.push(summary.threadKey);
+    }
+
+    return {
+      dismissedCount: dismissedThreadKeys.length,
+      dismissedThreadKeys,
+    };
+  }
+
   async function canUseIssueThread(orgId: string, userId: string, issueId: string) {
     const [row] = await db
       .select({ id: issues.id })
@@ -2595,6 +2664,15 @@ export function messengerService(db: Db) {
             where follow_row.org_id = ${orgId}
               and follow_row.user_id = ${userId}
               and follow_row.issue_id = ${issues.id}
+          )`,
+          sql`exists (
+            select 1
+            from ${activityLog} automation_notification_activity
+            where automation_notification_activity.org_id = ${orgId}
+              and automation_notification_activity.entity_type = 'issue'
+              and automation_notification_activity.entity_id = ${issues.id}::text
+              and automation_notification_activity.action = 'automation.issue_created_notification'
+              and automation_notification_activity.details->>'userId' = ${userId}
           )`,
         ),
       ))
@@ -2645,6 +2723,8 @@ export function messengerService(db: Db) {
 
   return {
     listCustomGroups,
+    listThreadTitles,
+    listCustomGroupThreadTitles,
     createCustomGroup,
     createCustomGroupWithEntries,
     updateCustomGroup,
@@ -2662,6 +2742,7 @@ export function messengerService(db: Db) {
     getApprovalsThread,
     getSystemThread,
     getThreadState,
+    dismissUnreadThreads,
     markThreadRead,
     setThreadRead: markThreadRead,
     setThreadPinned,

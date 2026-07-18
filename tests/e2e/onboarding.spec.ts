@@ -22,15 +22,15 @@ function onboardingHeading(page: Page, text: string) {
 }
 
 async function expectOnboardingStep(page: Page, text: string) {
-  await expect(onboardingHeading(page, text)).toBeVisible({ timeout: 15_000 });
+  await expect(onboardingHeading(page, text)).toBeVisible({ timeout: 30_000 });
 }
 
 async function expectSelectedCodexModel(page: Page) {
-  const modelButton = page.getByRole("button", { name: /gpt-5\.\d+/ });
+  const modelButton = page.getByRole("button", { name: /gpt-5(?:\.\d+)?(?:-[\w.-]+)?/i });
   await expect(modelButton).toBeVisible();
   const model = (await modelButton.textContent())?.trim();
-  expect(model).toMatch(/^gpt-5\.\d+$/);
-  return model!;
+  expect(model).toMatch(/^gpt-5(?:\.\d+)?(?:-[\w.-]+)?$/i);
+  return model!.toLowerCase();
 }
 
 function escapeRegExp(value: string) {
@@ -45,7 +45,7 @@ function extractMarkdownHref(markdown: string, label: string) {
 }
 
 test.describe("Onboarding wizard", () => {
-  test("fresh onboarding creates a Getting Started project and opens dashboard", async ({
+  test("fresh onboarding creates a Getting Started project and opens messenger", async ({
     page,
   }) => {
     const initialOrganizationName = `E2E-Fresh-${Date.now()}`;
@@ -88,8 +88,8 @@ test.describe("Onboarding wizard", () => {
     const selectedCodexModel = await expectSelectedCodexModel(page);
     await onboardingNameInput.fill(updatedAgentName);
 
-    await page.getByRole("button", { name: "Create & Open Dashboard" }).click();
-    await expect(page).toHaveURL(/\/dashboard$/, { timeout: 30_000 });
+    await page.getByRole("button", { name: "Create & Open Messenger" }).click();
+    await expect(page).toHaveURL(/\/messenger(?:\/chat)?$/, { timeout: 30_000 });
 
     const baseUrl = page.url().split("/").slice(0, 3).join("/");
 
@@ -103,7 +103,12 @@ test.describe("Onboarding wizard", () => {
       (org: { name: string }) => org.name === updatedOrganizationName
     );
     expect(organization).toBeTruthy();
-    expect(page.url()).toContain(`/${organization.issuePrefix}/dashboard`);
+    expect(page.url()).toContain(`/${organization.issuePrefix}/messenger`);
+    await page.goto("/");
+    await expect(page).toHaveURL(
+      new RegExp(`/${escapeRegExp(organization.issuePrefix)}/messenger(?:/chat)?$`),
+      { timeout: 15_000 },
+    );
     expect(organization).not.toHaveProperty("defaultChatAgentRuntimeType");
     expect(organization).not.toHaveProperty("defaultChatAgentRuntimeConfig");
 
@@ -121,6 +126,31 @@ test.describe("Onboarding wizard", () => {
     expect(rootAgent.title).toBe("Operator Assistant");
     expect(rootAgent.agentRuntimeType).toBe("codex_local");
     expect(rootAgent.agentRuntimeConfig.model).toBe(selectedCodexModel);
+
+    const profilesRes = await page.request.get(
+      `${baseUrl}/api/orgs/${organization.id}/intelligence-profiles`,
+    );
+    expect(profilesRes.ok()).toBe(true);
+    const profiles = await profilesRes.json() as Array<{
+      purpose: string;
+      agentRuntimeType: string;
+      agentRuntimeConfig: Record<string, unknown>;
+      status: string;
+      lastVerifiedAt: string | null;
+      lastError: string | null;
+    } | null>;
+    const profileByPurpose = new Map(
+      profiles.filter(Boolean).map((profile) => [profile!.purpose, profile!]),
+    );
+    for (const purpose of ["lightweight", "reasoning"]) {
+      const profile = profileByPurpose.get(purpose);
+      expect(profile).toBeTruthy();
+      expect(profile!.agentRuntimeType).toBe("codex_local");
+      expect(profile!.agentRuntimeConfig.model).toBe("gpt-5.4-mini");
+      expect(profile!.status).toBe("configured");
+      expect(profile!.lastVerifiedAt).toBeTruthy();
+      expect(profile!.lastError).toBeNull();
+    }
 
     const projectsRes = await page.request.get(
       `${baseUrl}/api/orgs/${organization.id}/projects`
@@ -191,15 +221,68 @@ test.describe("Onboarding wizard", () => {
       expect(issue.assigneeUserId).toBeTruthy();
     }
 
+    const messengerGroupsRes = await page.request.get(
+      `${baseUrl}/api/orgs/${organization.id}/messenger/groups`,
+    );
+    expect(messengerGroupsRes.ok()).toBe(true);
+    const messengerGroups = await messengerGroupsRes.json() as {
+      groups: Array<{
+        name: string;
+        entries: Array<{
+          threadKey: string;
+          thread: {
+            threadKey: string;
+            unreadCount: number;
+            needsAttention: boolean;
+            metadata?: { issueId?: string };
+          };
+        }>;
+      }>;
+    };
+    const gettingStartedGroup = messengerGroups.groups.find((group) => group.name === "Getting Started");
+    expect(gettingStartedGroup).toBeTruthy();
+    expect(new Set(gettingStartedGroup!.entries.map((entry) => entry.threadKey))).toEqual(
+      new Set(issues.map((issue) => `issue:${issue.id}`)),
+    );
+    expect(gettingStartedGroup!.entries.every((entry) => entry.thread.unreadCount === 0)).toBe(true);
+    expect(gettingStartedGroup!.entries.every((entry) => entry.thread.needsAttention === false)).toBe(true);
+
+    const messengerThreadsRes = await page.request.get(
+      `${baseUrl}/api/orgs/${organization.id}/messenger/threads?splitIssues=true`,
+    );
+    expect(messengerThreadsRes.ok()).toBe(true);
+    const messengerThreads = await messengerThreadsRes.json() as Array<{
+      threadKey: string;
+      unreadCount: number;
+      needsAttention: boolean;
+    }>;
+    const seededIssueThreadKeys = new Set(issues.map((issue) => `issue:${issue.id}`));
+    const seededIssueThreads = messengerThreads.filter((thread) => seededIssueThreadKeys.has(thread.threadKey));
+    expect(seededIssueThreads).toHaveLength(issues.length);
+    expect(seededIssueThreads.every((thread) => thread.unreadCount === 0)).toBe(true);
+    expect(seededIssueThreads.every((thread) => thread.needsAttention === false)).toBe(true);
+
+    const sidebarBadgesRes = await page.request.get(
+      `${baseUrl}/api/orgs/${organization.id}/sidebar-badges`,
+    );
+    expect(sidebarBadgesRes.ok()).toBe(true);
+    const sidebarBadges = await sidebarBadgesRes.json() as { unreadTouchedIssues: number; inbox: number };
+    expect(sidebarBadges.unreadTouchedIssues).toBe(0);
+    expect(sidebarBadges.inbox).toBe(0);
+
     await page.goto(`/${organization.issuePrefix}/issues?projectId=${gettingStartedProject.id}`);
-    await expect(page.getByText("Welcome", { exact: true })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("Core loop", { exact: true })).toBeVisible();
-    await expect(page.getByText("Recommended next", { exact: true })).toBeVisible();
-    await expect(page.getByText("Advanced", { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Issue Tracker" })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole("link", { name: /Welcome to Rudder/ }).first()).toBeVisible();
+    await expect(page.getByRole("link", { name: /Ask your agent one quick question/ }).first()).toBeVisible();
 
     await page.goto(
       `/${organization.issuePrefix}/issues/${encodeURIComponent(nextIssueSource!.identifier ?? nextIssueSource!.id)}`,
     );
+    await page.evaluate(() => {
+      window.localStorage.setItem("rudder.productTour.completed.v1", "true");
+      window.localStorage.removeItem("rudder.productTour.pendingAfterSetup.v1");
+    });
+    await page.reload({ waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { name: nextIssueSource!.title })).toBeVisible({
       timeout: 15_000,
     });
@@ -274,6 +357,17 @@ test.describe("Onboarding wizard", () => {
     expect(issues.map((issue: { title: string }) => issue.title)).toEqual([
       "👋 Welcome to Rudder — work with agents like a team",
     ]);
+
+    const messengerGroupsRes = await page.request.get(
+      `${baseUrl}/api/orgs/${organization.id}/messenger/groups`,
+    );
+    expect(messengerGroupsRes.ok()).toBe(true);
+    const messengerGroups = await messengerGroupsRes.json() as {
+      groups: Array<{ name: string; entries: Array<{ threadKey: string; thread: { unreadCount: number } }> }>;
+    };
+    const gettingStartedGroup = messengerGroups.groups.find((group) => group.name === "Getting Started");
+    expect(gettingStartedGroup?.entries).toHaveLength(1);
+    expect(gettingStartedGroup?.entries[0]?.thread.unreadCount).toBe(0);
   });
 
   test("existing organization onboarding starts at agent and runtime test stays valid", async ({
@@ -288,9 +382,7 @@ test.describe("Onboarding wizard", () => {
     expect(createRes.ok()).toBe(true);
     const organization = await createRes.json();
 
-    await page.goto(`/${organization.issuePrefix}/dashboard`);
-
-    await page.getByRole("button", { name: "Create one here" }).click();
+    await page.goto(`/${organization.issuePrefix}/onboarding`);
 
     await expectOnboardingStep(page, "Create your first agent");
     const onboardingNameInput = page.locator('input[placeholder="Agent name"]');

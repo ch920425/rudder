@@ -4,6 +4,7 @@ import {
   authUsers,
   cleanupStaleSysvSharedMemorySegments,
   createDb,
+  createLocalPostgresInstance,
   ensurePostgresDatabase,
   ensurePostgresRolePassword,
   getPostgresDataDirectory,
@@ -15,6 +16,8 @@ import {
   organizationMemberships,
   organizations,
   reconcilePendingMigrationHistory,
+  RUDDER_PRODUCTION_POSTGRES_VERSION,
+  type LocalPostgresInstance,
 } from "@rudderhq/db";
 import {
   WORKSPACE_BACKUP_DEFAULT_INTERVAL_HOURS,
@@ -33,6 +36,7 @@ import { stdin, stdout } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import { createRudderApp } from "./app.js";
+import { shouldStartAutomaticBackupSchedulers } from "./backup-scheduler-policy.js";
 import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-claim.js";
 import { loadConfig, type Config } from "./config.js";
 import { runScheduledDatabaseBackupOnce } from "./database-backup-scheduler.js";
@@ -64,6 +68,8 @@ import {
   logActivity,
   reconcilePersistedRuntimeServicesOnStartup,
   reconcileWorkspaceBackupArtifactStorage,
+  WORKSPACE_BACKUP_OFFLINE_INTERVAL_MS,
+  WORKSPACE_BACKUP_RUNNING_INTERVAL_MS,
   workspaceBackupService,
 } from "./services/index.js";
 import {
@@ -85,23 +91,6 @@ type BetterAuthSessionResult = {
   session: { id: string; userId: string } | null;
   user: BetterAuthSessionUser | null;
 };
-
-type EmbeddedPostgresInstance = {
-  initialise(): Promise<void>;
-  start(): Promise<void>;
-  stop(): Promise<void>;
-};
-
-type EmbeddedPostgresCtor = new (opts: {
-  databaseDir: string;
-  user: string;
-  password: string;
-  port: number;
-  persistent: boolean;
-  initdbFlags?: string[];
-  onLog?: (message: unknown) => void;
-  onError?: (message: unknown) => void;
-}) => EmbeddedPostgresInstance;
 
 const WORKSPACE_BACKUP_SCHEDULER_TICK_MS = 60 * 60 * 1000;
 
@@ -566,14 +555,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   }
   
   let db;
-  let embeddedPostgres: EmbeddedPostgresInstance | null = null;
+  let embeddedPostgres: LocalPostgresInstance | null = null;
   let embeddedPostgresStartedByThisProcess = false;
   let appHandle: Awaited<ReturnType<typeof createRudderApp>> | null = null;
   let migrationSummary: MigrationSummary = "skipped";
   let activeDatabaseConnectionString: string;
   let startupDbInfo:
     | { mode: "external-postgres"; connectionString: string }
-    | { mode: "embedded-postgres"; dataDir: string; port: number };
+    | { mode: "embedded-postgres"; provider: string; dataDir: string; port: number; postgresBinDir?: string };
   options.onEvent?.({ stage: "database", message: "Preparing database" });
   if (config.databaseUrl) {
     migrationSummary = await ensureMigrations(config.databaseUrl, "PostgreSQL");
@@ -583,20 +572,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     activeDatabaseConnectionString = config.databaseUrl;
     startupDbInfo = { mode: "external-postgres", connectionString: config.databaseUrl };
   } else {
-    const moduleName = "embedded-postgres";
-    let EmbeddedPostgres: EmbeddedPostgresCtor;
-    try {
-      const mod = await import(moduleName);
-      EmbeddedPostgres = mod.default as EmbeddedPostgresCtor;
-    } catch {
-      throw new Error(
-        "Embedded PostgreSQL mode requires dependency `embedded-postgres`. Reinstall dependencies (without omitting required packages), or set DATABASE_URL for external Postgres.",
-      );
-    }
-  
     const dataDir = resolve(config.embeddedPostgresDataDir);
     const configuredPort = config.embeddedPostgresPort;
     let port = configuredPort;
+    let localPostgresProvider = "embedded-postgres";
+    let localPostgresBinDir: string | undefined;
     const embeddedPostgresLogBuffer: string[] = [];
     const EMBEDDED_POSTGRES_LOG_BUFFER_LIMIT = 120;
     const verboseEmbeddedPostgresLogs = process.env.RUDDER_EMBEDDED_POSTGRES_VERBOSE === "true";
@@ -643,8 +623,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       }
       return result.connectionString;
     };
-    const createEmbeddedPostgresInstance = (candidatePort: number) =>
-      new EmbeddedPostgres({
+    const createEmbeddedPostgresInstance = async (candidatePort: number) => {
+      const selection = await createLocalPostgresInstance({
         databaseDir: dataDir,
         user: "rudder",
         password: "rudder",
@@ -654,6 +634,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         onLog: appendEmbeddedPostgresLog,
         onError: appendEmbeddedPostgresLog,
       });
+      localPostgresProvider = selection.provider === "official-postgres"
+        ? `postgresql-${RUDDER_PRODUCTION_POSTGRES_VERSION}`
+        : "embedded-postgres";
+      localPostgresBinDir = selection.postgresBinDir;
+      return selection.instance;
+    };
   
     if (config.databaseMode === "postgres") {
       logger.warn("Database mode is postgres but no connection string was set; falling back to embedded PostgreSQL");
@@ -707,8 +693,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           logger.warn(`Embedded PostgreSQL port is in use; using next free port (requestedPort=${configuredPort}, selectedPort=${detectedPort})`);
         }
         port = detectedPort;
-        logger.info(`Using embedded PostgreSQL because no DATABASE_URL set (dataDir=${dataDir}, port=${port})`);
-        embeddedPostgres = createEmbeddedPostgresInstance(port);
+        embeddedPostgres = await createEmbeddedPostgresInstance(port);
+        logger.info(`Using local PostgreSQL because no DATABASE_URL set (provider=${localPostgresProvider}, dataDir=${dataDir}, port=${port})`);
 
         if (!clusterAlreadyInitialized) {
           try {
@@ -735,7 +721,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 { removedSegmentIds: recovered.removedIds },
                 "Recovered stale SysV shared memory segments after embedded PostgreSQL startup failure; retrying once",
               );
-              embeddedPostgres = createEmbeddedPostgresInstance(port);
+              embeddedPostgres = await createEmbeddedPostgresInstance(port);
               try {
                 await embeddedPostgres.start();
               } catch (retryErr) {
@@ -771,16 +757,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     });
   
     db = createDb(embeddedConnectionString);
-    logger.info("Embedded PostgreSQL ready");
+    if (localPostgresProvider === `postgresql-${RUDDER_PRODUCTION_POSTGRES_VERSION}`) {
+      logger.info({ postgresBinDir: localPostgresBinDir }, `PostgreSQL ${RUDDER_PRODUCTION_POSTGRES_VERSION} production runtime ready`);
+    } else {
+      logger.info("Embedded PostgreSQL ready");
+    }
     activeDatabaseConnectionString = embeddedConnectionString;
-    startupDbInfo = { mode: "embedded-postgres", dataDir, port };
+    startupDbInfo = { mode: "embedded-postgres", provider: localPostgresProvider, dataDir, port, ...(localPostgresBinDir ? { postgresBinDir: localPostgresBinDir } : {}) };
   }
   
   const liveOrganizationRows = await db
-    .select({ id: organizations.id })
+    .select({ id: organizations.id, name: organizations.name, urlKey: organizations.urlKey })
     .from(organizations);
+  const liveOrganizations = liveOrganizationRows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    urlKey: row.urlKey,
+  }));
   const liveOrganizationIds = liveOrganizationRows.map((row) => row.id);
-  const organizationStorageReconciliation = await reconcileOrganizationStorageRoots(liveOrganizationIds);
+  const organizationStorageReconciliation = await reconcileOrganizationStorageRoots(liveOrganizations);
   const organizationStorageMigrations = organizationStorageReconciliation.migrations;
   const migratedOrganizationStorage = organizationStorageMigrations.filter((result) => result.migrated);
   const skippedOrganizationStorageMigrations = organizationStorageMigrations.filter((result) =>
@@ -1117,7 +1112,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       });
   }
   
-  if (config.databaseBackupEnabled) {
+  const automaticBackupSchedulersEnabled = shouldStartAutomaticBackupSchedulers(localEnv);
+
+  if (config.databaseBackupEnabled && automaticBackupSchedulersEnabled) {
     const backupIntervalMs = config.databaseBackupIntervalMinutes * 60 * 1000;
     let backupInFlight = false;
   
@@ -1156,11 +1153,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     }, backupIntervalMs));
   }
 
-  {
+  if (automaticBackupSchedulersEnabled) {
     const workspaceBackups = workspaceBackupService(db as any);
     let workspaceBackupInFlight = false;
 
-    const runScheduledWorkspaceBackups = async () => {
+    const runScheduledWorkspaceBackups = async (mode: "startup" | "running") => {
       if (workspaceBackupInFlight) {
         logger.warn("Skipping scheduled workspace backup tick because a previous tick is still running");
         return;
@@ -1168,7 +1165,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
       workspaceBackupInFlight = true;
       try {
-        const result = await workspaceBackups.runScheduledBackups();
+        const result = await workspaceBackups.runScheduledBackups({
+          intervalMs: mode === "startup" ? WORKSPACE_BACKUP_OFFLINE_INTERVAL_MS : WORKSPACE_BACKUP_RUNNING_INTERVAL_MS,
+        });
         for (const recovery of result.sparseRecoveries) {
           try {
             await logActivity(db as any, {
@@ -1256,13 +1255,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     logger.info(
       {
         intervalHours: WORKSPACE_BACKUP_DEFAULT_INTERVAL_HOURS,
+        runningIntervalHours: WORKSPACE_BACKUP_RUNNING_INTERVAL_MS / (60 * 60 * 1000),
+        offlineIntervalHours: WORKSPACE_BACKUP_OFFLINE_INTERVAL_MS / (60 * 60 * 1000),
         retentionDays: WORKSPACE_BACKUP_DEFAULT_RETENTION_DAYS,
       },
       "Automatic workspace backups enabled",
     );
-    void runScheduledWorkspaceBackups();
+    void runScheduledWorkspaceBackups("startup");
     intervalHandles.push(setInterval(() => {
-      void runScheduledWorkspaceBackups();
+      void runScheduledWorkspaceBackups("running");
     }, WORKSPACE_BACKUP_SCHEDULER_TICK_MS));
   }
   
@@ -1303,7 +1304,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           migrationSummary,
           heartbeatSchedulerEnabled: config.heartbeatSchedulerEnabled,
           heartbeatSchedulerIntervalMs: config.heartbeatSchedulerIntervalMs,
-          databaseBackupEnabled: config.databaseBackupEnabled,
+          databaseBackupEnabled: config.databaseBackupEnabled && automaticBackupSchedulersEnabled,
           databaseBackupIntervalMinutes: config.databaseBackupIntervalMinutes,
           databaseBackupRetentionDays: config.databaseBackupRetentionDays,
           databaseBackupDir: config.databaseBackupDir,

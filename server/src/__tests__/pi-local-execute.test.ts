@@ -38,6 +38,14 @@ if (capturePath) {
     rudderEnvKeys: Object.keys(process.env)
       .filter((key) => key.startsWith("RUDDER_"))
       .sort(),
+    rudderManagedEnv: {
+      RUDDER_API_URL: process.env.RUDDER_API_URL || null,
+      RUDDER_API_KEY: process.env.RUDDER_API_KEY || null,
+      RUDDER_ORG_ID: process.env.RUDDER_ORG_ID || null,
+      RUDDER_AGENT_ID: process.env.RUDDER_AGENT_ID || null,
+      RUDDER_RUN_ID: process.env.RUDDER_RUN_ID || null,
+      RUDDER_PROJECT_LIBRARY_PATH: process.env.RUDDER_PROJECT_LIBRARY_PATH || null,
+    },
     gitIdentity: captureGitIdentityEnv(),
   }), "utf8");
 }
@@ -98,9 +106,26 @@ if (process.env.RUDDER_TEST_PI_SEMANTIC_ERROR === "1") {
     message: {
       role: "assistant",
       stopReason: "error",
-      errorMessage: "402 membership benefits unavailable",
+      errorMessage: "401 status code (no body)",
       text: "",
       usage: { input: 0, output: 0, cacheRead: 0, cost: { total: 0 } }
+    }
+  });
+  emitJson({ type: "agent_end", messageCount: 2 });
+  process.exit(0);
+}
+if (process.env.RUDDER_TEST_PI_NON_AUTH_ERROR_WITH_AUTH_WORDS === "1") {
+  emitJson({ type: "session", version: 3, id: "pi-session-1", timestamp: new Date().toISOString(), cwd: process.cwd() });
+  emitJson({ type: "agent_start" });
+  emitJson({ type: "turn_start" });
+  emitJson({
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "I can document API key rotation and membership benefits later." }],
+      stopReason: "error",
+      errorMessage: "model overloaded before completion",
+      usage: { input: 1, output: 0, cacheRead: 0, cost: { total: 0 } }
     }
   });
   emitJson({ type: "agent_end", messageCount: 2 });
@@ -130,6 +155,44 @@ async function createSkillDir(root: string, name: string) {
   return skillDir;
 }
 
+async function createOperatorHomeSentinels(home: string) {
+  await fs.mkdir(path.join(home, ".ssh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".config", "gh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".npm"), { recursive: true });
+  await fs.mkdir(path.join(home, ".vscode"), { recursive: true });
+  await fs.writeFile(path.join(home, ".npmrc"), "//registry.example/:_authToken=secret\n", "utf8");
+  await fs.writeFile(path.join(home, ".git-credentials"), "https://token@example.invalid\n", "utf8");
+  await fs.writeFile(path.join(home, ".ssh", "config"), "Host example\n", "utf8");
+  await fs.writeFile(path.join(home, ".config", "gh", "hosts.yml"), "github.com: {}\n", "utf8");
+  await fs.writeFile(path.join(home, ".npm", "sentinel"), "operator npm cache\n", "utf8");
+  await fs.writeFile(path.join(home, ".vscode", "settings.json"), "{}\n", "utf8");
+}
+
+async function expectNoOperatorHomeSentinelsInManagedHome(managedHome: string) {
+  for (const relativePath of [
+    ".npmrc",
+    ".git-credentials",
+    ".ssh",
+    ".config/gh",
+    ".npm",
+    ".vscode",
+  ]) {
+    await expect(fs.lstat(path.join(managedHome, relativePath))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }
+}
+
+async function createLegacyManagedCredentialBridgeSentinels(operatorHome: string, managedHome: string) {
+  await fs.mkdir(managedHome, { recursive: true });
+  for (const relativePath of [".npmrc", ".git-credentials", ".ssh", ".config/gh", ".npm", ".vscode"]) {
+    const source = path.join(operatorHome, relativePath);
+    const target = path.join(managedHome, relativePath);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.symlink(source, target);
+  }
+}
+
 type CapturePayload = {
   argv: string[];
   stdin: string;
@@ -138,6 +201,7 @@ type CapturePayload = {
   piCodingAgentDir: string | null;
   piCodingAgentSessionDir: string | null;
   rudderEnvKeys: string[];
+  rudderManagedEnv: Record<string, string | null>;
   gitIdentity: GitIdentityCapture;
 };
 
@@ -152,6 +216,15 @@ describe("pi execute", { timeout: 20_000 }, () => {
     const commandPath = path.join(root, "pi");
     const capturePath = path.join(root, "capture.json");
     const operatorSkillPath = path.join(root, ".pi", "agent", "skills", "operator-skill", "SKILL.md");
+    const managedPiHome = path.join(
+      root,
+      ".rudder",
+      "instances",
+      "default",
+      "organizations",
+      "organization-1",
+      "pi-home",
+    );
     const instructionsPath = path.join(root, "instructions", "AGENTS.md");
     const soulPath = path.join(root, "instructions", "SOUL.md");
     const toolsPath = path.join(root, "instructions", "TOOLS.md");
@@ -160,6 +233,8 @@ describe("pi execute", { timeout: 20_000 }, () => {
     await fs.mkdir(path.dirname(operatorSkillPath), { recursive: true });
     await fs.mkdir(path.dirname(instructionsPath), { recursive: true });
     await fs.writeFile(operatorSkillPath, "---\nname: operator-skill\n---\n", "utf8");
+    await createOperatorHomeSentinels(root);
+    await createLegacyManagedCredentialBridgeSentinels(root, managedPiHome);
     await fs.writeFile(instructionsPath, "# Agent Instructions\n", "utf8");
     await fs.writeFile(soulPath, "# Agent Soul\n", "utf8");
     await fs.writeFile(toolsPath, "# Agent Tools\n", "utf8");
@@ -172,6 +247,7 @@ describe("pi execute", { timeout: 20_000 }, () => {
     let realizedSkills: unknown[] = [];
     let nativeDiscoverableSkills: unknown[] | undefined;
     let agentInstructionStack = "";
+    let rudderMcp: unknown;
     const runtimeSkillsRoot = path.join(root, "runtime-skills");
     const rudderDir = await createSkillDir(runtimeSkillsRoot, "rudder");
     const asciiHeartDir = await createSkillDir(runtimeSkillsRoot, "ascii-heart");
@@ -201,6 +277,12 @@ describe("pi execute", { timeout: 20_000 }, () => {
           model: "openai/gpt-test",
           env: {
             ...clearInheritedGitIdentityEnv,
+            RUDDER_AGENT_ID: "forbidden-agent",
+            RUDDER_API_KEY: "forbidden-api-key",
+            RUDDER_API_URL: "https://forbidden.example.invalid",
+            RUDDER_ORG_ID: "forbidden-org",
+            RUDDER_PROJECT_LIBRARY_PATH: "forbidden/project-library",
+            RUDDER_RUN_ID: "forbidden-run",
             RUDDER_TEST_CAPTURE_PATH: capturePath,
           },
           instructionsFilePath: instructionsPath,
@@ -240,6 +322,7 @@ describe("pi execute", { timeout: 20_000 }, () => {
           realizedSkills = meta.realizedSkills ?? [];
           nativeDiscoverableSkills = meta.nativeDiscoverableSkills;
           agentInstructionStack = meta.agentInstructionStack ?? "";
+          rudderMcp = meta.rudderMcp;
         },
       });
 
@@ -247,22 +330,15 @@ describe("pi execute", { timeout: 20_000 }, () => {
       expect(result.errorMessage).toBeNull();
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
       expectPreparedGitConfigCapture(capture);
-      const managedPiHome = path.join(
-        root,
-        ".rudder",
-        "instances",
-        "default",
-        "organizations",
-        "organization-1",
-        "pi-home",
-      );
       const managedPiAgentDir = path.join(managedPiHome, ".pi", "agent");
       expect(capture.home).toBe(root);
-      expect(capture.userProfile).toBe(process.env.USERPROFILE ?? root);
+      expect(capture.userProfile).toBe(root);
       expect(capture.piCodingAgentDir).toBe(managedPiAgentDir);
       expect(capture.piCodingAgentSessionDir).toBe(path.join(managedPiHome, ".pi", "paperclips"));
+      await expectNoOperatorHomeSentinelsInManagedHome(managedPiHome);
       expect(capture.argv).toEqual(expect.arrayContaining(["--print", "--mode", "json"]));
       expect(capture.argv).not.toContain("rpc");
+      expect(capture.argv).toEqual(expect.arrayContaining(["--no-skills", "--skill", path.join(managedPiAgentDir, "skills")]));
       expect(capture.argv).toEqual(expect.arrayContaining(["--skill", path.join(managedPiAgentDir, "skills")]));
       expect(capture.argv.at(-1)).toContain("Follow the rudder heartbeat.");
       expect(capture.stdin).toBe("");
@@ -275,6 +351,12 @@ describe("pi execute", { timeout: 20_000 }, () => {
       expect(systemPrompt).toContain("# Tacit Memory");
       expect(systemPrompt).toContain("## Your Current Automations");
       expect(systemPrompt).toContain("# Rudder Heartbeat Instruction");
+      expect(systemPrompt).toContain("# Enabled Rudder Skills");
+      expect(systemPrompt).toContain("Only skills listed in this section are enabled by Rudder for this run.");
+      expect(systemPrompt).toContain("Use a plain newline-separated list. Do not use prose, bullets, Markdown, code spans, explanations, prefixes, or suffixes.");
+      expect(systemPrompt).toContain("If exactly one skill is listed, answer exactly that runtime skill name and nothing else.");
+      expect(systemPrompt).toContain("- ascii-heart");
+      expect(systemPrompt).not.toContain("- ascii-heart: ascii-heart");
       expect(systemPrompt.match(/## Your Current Automations/g)).toHaveLength(1);
       expect(systemPrompt.indexOf("# Agent Instructions")).toBeLessThan(systemPrompt.indexOf("# Agent Soul"));
       expect(systemPrompt.indexOf("# Agent Soul")).toBeLessThan(systemPrompt.indexOf("# Agent Tools"));
@@ -288,6 +370,7 @@ describe("pi execute", { timeout: 20_000 }, () => {
       expect(agentInstructionStack).toContain("# Agent Soul");
       expect(agentInstructionStack).toContain("# Agent Tools");
       expect(agentInstructionStack).toContain("# Tacit Memory");
+      expect(agentInstructionStack).toContain("# Enabled Rudder Skills");
       expect(agentInstructionStack).not.toContain("## Agent Instruction:");
       expect(agentInstructionStack).toContain("## Your Current Automations");
       expect(agentInstructionStack).not.toContain("[startup context omitted from persisted prompt]");
@@ -295,9 +378,18 @@ describe("pi execute", { timeout: 20_000 }, () => {
         "RUDDER_PROJECT_LIBRARY_PATH",
         "RUDDER_PROJECT_LIBRARY_ROOT",
       ]));
+      expect(capture.rudderManagedEnv).toMatchObject({
+        RUDDER_API_URL: "http://localhost:3100",
+        RUDDER_API_KEY: "run-jwt-token",
+        RUDDER_ORG_ID: "organization-1",
+        RUDDER_AGENT_ID: "agent-1",
+        RUDDER_RUN_ID: "run-pi-memory",
+        RUDDER_PROJECT_LIBRARY_PATH: "projects/product",
+      });
       expect(commandNotes).toContain("Loaded agent memory instructions from $AGENT_HOME/instructions/MEMORY.md");
       expect(promptMetrics.memoryChars).toBeGreaterThan(0);
       expect(promptMetrics.instructionEntryChars).toBeGreaterThan(0);
+      expect(promptMetrics.skillBoundaryPromptChars).toBeGreaterThan(0);
       expect(loadedSkills).toEqual([
         expect.objectContaining({
           key: "ascii-heart",
@@ -306,6 +398,12 @@ describe("pi execute", { timeout: 20_000 }, () => {
       ]);
       expect(realizedSkills).toEqual(loadedSkills);
       expect(nativeDiscoverableSkills).toBeUndefined();
+      expect(rudderMcp).toEqual({
+        available: false,
+        serverName: "rudder-control-plane",
+        toolCount: 69,
+        fallbackReason: "Pi CLI does not expose a supported MCP server configuration surface in this adapter.",
+      });
       expect((await fs.lstat(path.join(managedPiAgentDir, "skills", "ascii-heart"))).isSymbolicLink()).toBe(true);
       expect(await fs.realpath(path.join(managedPiAgentDir, "skills", "ascii-heart"))).toBe(
         await fs.realpath(asciiHeartDir),
@@ -318,6 +416,224 @@ describe("pi execute", { timeout: 20_000 }, () => {
       else process.env.HOME = previousHome;
       if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
       else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes previously materialized Pi skills when they are no longer selected", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-pi-prune-skill-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "pi");
+    const capturePath = path.join(root, "capture.json");
+    const runtimeSkillsRoot = path.join(root, "runtime-skills");
+    const managedPiHome = path.join(
+      root,
+      ".rudder",
+      "instances",
+      "default",
+      "organizations",
+      "organization-1",
+      "pi-home",
+    );
+    const managedSkillsHome = path.join(managedPiHome, ".pi", "agent", "skills");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakePiCommand(commandPath);
+
+    const asciiHeartDir = await createSkillDir(runtimeSkillsRoot, "ascii-heart");
+    await fs.mkdir(managedSkillsHome, { recursive: true });
+    await fs.symlink(asciiHeartDir, path.join(managedSkillsHome, "ascii-heart"));
+
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    const previousRudderHome = process.env.RUDDER_HOME;
+    const previousInstanceId = process.env.RUDDER_INSTANCE_ID;
+    const previousLocalEnv = process.env.RUDDER_LOCAL_ENV;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+    process.env.RUDDER_HOME = path.join(root, ".rudder");
+    process.env.RUDDER_INSTANCE_ID = "default";
+    delete process.env.RUDDER_LOCAL_ENV;
+
+    let loadedSkills: unknown[] = [{ key: "before" }];
+
+    try {
+      const result = await execute({
+        runId: "run-pi-prune-skill",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Pi Agent",
+          agentRuntimeType: "pi",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "openai/gpt-test",
+          env: {
+            ...clearInheritedGitIdentityEnv,
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          rudderRuntimeSkills: [
+            {
+              name: "ascii-heart",
+              source: asciiHeartDir,
+            },
+          ],
+          rudderSkillSync: {
+            desiredSkills: [],
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+        onMeta: async (meta) => {
+          loadedSkills = meta.loadedSkills ?? [];
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+      expect(capture.argv.at(-1)).not.toContain("## Skill: ascii-heart");
+      await expect(fs.lstat(path.join(managedSkillsHome, "ascii-heart"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(loadedSkills).toEqual([]);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      if (previousRudderHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousRudderHome;
+      if (previousInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousInstanceId;
+      if (previousLocalEnv === undefined) delete process.env.RUDDER_LOCAL_ENV;
+      else process.env.RUDDER_LOCAL_ENV = previousLocalEnv;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prepares managed OpenCode anonymous model config for Pi without writing operator Pi config", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-pi-opencode-models-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "pi");
+    const capturePath = path.join(root, "capture.json");
+    const operatorModelsPath = path.join(root, ".pi", "agent", "models.json");
+    const operatorSettingsPath = path.join(root, ".pi", "agent", "settings.json");
+    const managedPiHome = path.join(
+      root,
+      ".rudder",
+      "instances",
+      "default",
+      "organizations",
+      "organization-1",
+      "pi-home",
+    );
+    const managedPiAgentDir = path.join(managedPiHome, ".pi", "agent");
+    const managedModelsPath = path.join(managedPiAgentDir, "models.json");
+    const managedSettingsPath = path.join(managedPiAgentDir, "settings.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(path.dirname(operatorModelsPath), { recursive: true });
+    await fs.writeFile(
+      operatorModelsPath,
+      JSON.stringify({
+        providers: {
+          privateProvider: { apiKey: "PRIVATE_OPERATOR_KEY" },
+        },
+      }),
+      "utf8",
+    );
+    await fs.writeFile(operatorSettingsPath, JSON.stringify({ packages: ["operator-only-package"] }), "utf8");
+    await writeFakePiCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    const previousRudderHome = process.env.RUDDER_HOME;
+    const previousInstanceId = process.env.RUDDER_INSTANCE_ID;
+    const previousOpenCodeApiKey = process.env.OPENCODE_API_KEY;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+    process.env.RUDDER_HOME = path.join(root, ".rudder");
+    process.env.RUDDER_INSTANCE_ID = "default";
+    delete process.env.OPENCODE_API_KEY;
+
+    try {
+      const result = await execute({
+        runId: "run-pi-opencode-models",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Pi Agent",
+          agentRuntimeType: "pi",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "opencode/deepseek-v4-flash-free",
+          env: {
+            ...clearInheritedGitIdentityEnv,
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+      expect(capture.argv).toEqual(expect.arrayContaining(["--provider", "opencode", "--model", "deepseek-v4-flash-free"]));
+      expect((await fs.lstat(managedModelsPath)).isSymbolicLink()).toBe(false);
+      const managedModels = JSON.parse(await fs.readFile(managedModelsPath, "utf8"));
+      expect(managedModels).toEqual({
+        providers: {
+          opencode: {
+            apiKey: "RUDDER_OPENCODE_ANONYMOUS",
+            authHeader: false,
+            headers: {
+              Authorization: "",
+            },
+          },
+        },
+      });
+      const operatorModels = JSON.parse(await fs.readFile(operatorModelsPath, "utf8"));
+      expect(operatorModels).toEqual({
+        providers: {
+          privateProvider: { apiKey: "PRIVATE_OPERATOR_KEY" },
+        },
+      });
+      await expect(fs.lstat(managedSettingsPath)).rejects.toMatchObject({ code: "ENOENT" });
+      const operatorSettings = JSON.parse(await fs.readFile(operatorSettingsPath, "utf8"));
+      expect(operatorSettings).toEqual({ packages: ["operator-only-package"] });
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      if (previousRudderHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousRudderHome;
+      if (previousInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousInstanceId;
+      if (previousOpenCodeApiKey === undefined) delete process.env.OPENCODE_API_KEY;
+      else process.env.OPENCODE_API_KEY = previousOpenCodeApiKey;
       await fs.rm(root, { recursive: true, force: true });
     }
   });
@@ -434,8 +750,63 @@ describe("pi execute", { timeout: 20_000 }, () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(result.errorMessage).toBe("402 membership benefits unavailable");
+      expect(result.errorCode).toBe("pi_auth_required");
+      expect(result.errorMessage).toBe("401 status code (no body)");
       expect(result.summary).toBe("");
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not classify non-auth Pi semantic failures from ordinary stdout text", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-pi-execute-non-auth-error-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "pi");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakePiCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+    try {
+      const result = await execute({
+        runId: "run-pi-non-auth-error",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Pi Agent",
+          agentRuntimeType: "pi",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "openai/gpt-test",
+          env: {
+            ...clearInheritedGitIdentityEnv,
+            RUDDER_TEST_PI_NON_AUTH_ERROR_WITH_AUTH_WORDS: "1",
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorCode).toBeNull();
+      expect(result.errorMessage).toBe("model overloaded before completion");
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;

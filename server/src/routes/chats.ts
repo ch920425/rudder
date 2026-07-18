@@ -8,7 +8,6 @@ import {
   createChatConversationSchema,
   createChatQueuedMessageSchema,
   forkChatConversationSchema,
-  formatMessengerTitle,
   steerChatQueuedMessageSchema,
   updateChatConversationSchema,
   updateChatQueuedMessageSchema,
@@ -50,6 +49,10 @@ import {
   getActiveChatGeneration,
   hasActiveChatGeneration
 } from "../services/chat-generation-locks.js";
+import {
+  buildChatTitlePromptFromMessages,
+  chatTitleGenerationService,
+} from "../services/chat-title-generation.js";
 import { validateCron } from "../services/cron.js";
 import {
   accessService,
@@ -67,6 +70,10 @@ import {
 } from "../services/index.js";
 import { sanitizeStartupContextPromptForPersistence } from "../services/runtime-kernel/heartbeat.core.js";
 import { summarizeRuntimeSkillsForTrace } from "../services/runtime-trace-metadata.js";
+import {
+  runtimeResultText,
+  sanitizeGeneratedTitle,
+} from "../services/title-generation.js";
 import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { wakeIssueAssigneeAfterChatConversion } from "./chat-issue-assignment-wakeup.js";
@@ -87,10 +94,8 @@ export function chatRoutes(db: Db, storage: StorageService) {
   const operatorProfiles = operatorProfileService(db);
   const heartbeat = heartbeatService(db);
   const productIntelligence = productIntelligenceService(db);
+  const chatTitles = chatTitleGenerationService({ chats: svc, productIntelligence });
 
-  const CHAT_TITLE_SOURCE_LIMIT = 1600;
-  const CHAT_TITLE_MAX_LENGTH = 80;
-  const CHAT_TITLE_REGENERATION_MESSAGE_LIMIT = 12;
   const CHAT_ASSISTANT_RECOVERABLE_FAILURE_FALLBACK_MESSAGE =
     "The assistant reply could not be completed. Rudder saved this attempt for diagnostics; retry when ready.";
 
@@ -170,116 +175,13 @@ export function chatRoutes(db: Db, storage: StorageService) {
     return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
   }
 
-  function buildChatTitlePrompt(body: string, sourceLabel = "First user message") {
-    const normalized = body.replace(/\s+/g, " ").trim();
-    const source = normalized.length > CHAT_TITLE_SOURCE_LIMIT
-      ? `${normalized.slice(0, CHAT_TITLE_SOURCE_LIMIT)}\n\n[Input truncated for title generation.]`
-      : normalized;
-    return [
-      "Generate a concise title for this chat.",
-      "Rules:",
-      "- Return only the title text.",
-      "- No quotes, markdown, emoji, or trailing punctuation.",
-      `- Maximum ${CHAT_TITLE_MAX_LENGTH} characters.`,
-      "",
-      `${sourceLabel}:`,
-      source,
-    ].join("\n");
-  }
-
-  function runtimeResultText(result: unknown) {
-    if (!result || typeof result !== "object") return "";
-    const candidate = result as Record<string, unknown>;
-    if (candidate.timedOut === true || candidate.signal !== null || candidate.exitCode !== 0) return "";
-    for (const key of ["output", "stdout", "text", "message", "summary"]) {
-      const value = candidate[key];
-      if (typeof value === "string" && value.trim().length > 0) return value;
+  function assertChatLocalMutationAllowed(conversation: ChatConversation) {
+    if (conversation.mutability === "external_bound_chat") {
+      throw conflict("Fork this Feishu chat to continue in Rudder");
     }
-    if (candidate.resultJson && typeof candidate.resultJson === "object") {
-      const resultJson = candidate.resultJson as Record<string, unknown>;
-      for (const key of ["output", "stdout", "text", "message", "summary"]) {
-        const value = resultJson[key];
-        if (typeof value === "string" && value.trim().length > 0) return value;
-      }
-    }
-    return "";
   }
 
-  function sanitizeGeneratedChatTitle(raw: string) {
-    let title = raw
-      .replace(/^```(?:\w+)?\s*/i, "")
-      .replace(/\s*```$/i, "")
-      .trim()
-      .replace(/^#+\s*/, "")
-      .replace(/^[-*]\s*/, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    title = title.replace(/^["'`]+|["'`]+$/g, "").trim();
-    title = title.replace(/[.!?:;]+$/g, "").trim();
-    if (!title) return null;
-    return title.length > CHAT_TITLE_MAX_LENGTH
-      ? title.slice(0, CHAT_TITLE_MAX_LENGTH).trim()
-      : title;
-  }
-
-  function fallbackChatTitleFromBody(body: string) {
-    return formatMessengerTitle(body, { max: CHAT_TITLE_MAX_LENGTH });
-  }
-
-  function buildChatTitlePromptFromMessages(messages: ChatMessage[]) {
-    const source = messages
-      .filter((message) => message.role === "user" || message.role === "assistant")
-      .slice(-CHAT_TITLE_REGENERATION_MESSAGE_LIMIT)
-      .map((message) => `${message.role}: ${message.body}`)
-      .join("\n\n")
-      .trim();
-    return source ? buildChatTitlePrompt(source, "Conversation excerpt") : null;
-  }
-
-  function startChatTitleGeneration(conversation: ChatConversation, body: string) {
-    if (conversation.title !== "New chat" || body.trim().length === 0) return;
-    const prompt = buildChatTitlePrompt(body);
-    const fallbackTitle = fallbackChatTitleFromBody(body);
-    void (async () => {
-      if (fallbackTitle) {
-        await svc.updateDefaultTitle(conversation.id, fallbackTitle);
-      }
-      try {
-        const result = await productIntelligence.execute({
-          orgId: conversation.orgId,
-          purpose: "lightweight",
-          feature: "chat_title",
-          prompt,
-        });
-        const title = sanitizeGeneratedChatTitle(runtimeResultText(result));
-        if (title) {
-          if (fallbackTitle) {
-            await svc.replaceSystemGeneratedTitle(conversation.id, fallbackTitle, title);
-          } else {
-            await svc.updateDefaultTitle(conversation.id, title);
-          }
-        }
-      } catch (error) {
-        logger.warn(
-          {
-            err: error,
-            conversationId: conversation.id,
-            orgId: conversation.orgId,
-          },
-          "Failed to generate chat title with organization lightweight model",
-        );
-      }
-    })().catch((error) => {
-      logger.warn(
-        {
-          err: error,
-          conversationId: conversation.id,
-          orgId: conversation.orgId,
-        },
-        "Failed to update chat title",
-      );
-    });
-  }
+  const startChatTitleGeneration = chatTitles.startAutomaticGeneration;
 
   async function generateChatTitle(orgId: string, prompt: string) {
     const result = await productIntelligence.execute({
@@ -288,7 +190,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       feature: "chat_title",
       prompt,
     });
-    return sanitizeGeneratedChatTitle(runtimeResultText(result));
+    return sanitizeGeneratedTitle(runtimeResultText(result));
   }
 
   function positiveIntegerQuery(value: unknown, fallback: number, max: number) {
@@ -565,6 +467,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
     actor: ActorInfo,
     editUserMessageId?: string | null,
   ) {
+    assertChatLocalMutationAllowed(conversation);
     const userMessage = await svc.addUserChatMessage(
       conversation.id,
       conversation.orgId,
@@ -597,6 +500,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
     body: string,
     actor: ActorInfo,
   ) {
+    assertChatLocalMutationAllowed(conversation);
     if (!actor.agentId) {
       throw forbidden("Agent authentication required");
     }
@@ -636,6 +540,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
     files: Array<{ mimetype: string; buffer: Buffer; originalname: string }>,
     actor: ActorInfo,
   ): Promise<ChatAttachment[]> {
+    assertChatLocalMutationAllowed(conversation);
     const attachments: ChatAttachment[] = [];
     for (const file of files) {
       const contentType = (file.mimetype || "").toLowerCase();
@@ -1343,6 +1248,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(existing as ChatConversation);
     if (req.body.primaryIssueId) {
       const issue = await issuesSvc.getById(req.body.primaryIssueId);
       if (!issue || issue.orgId !== existing.orgId) {
@@ -1364,7 +1270,6 @@ export function chatRoutes(db: Db, storage: StorageService) {
         return;
       }
     }
-
     const updated = await svc.update(existing.id, {
       ...req.body,
       resolvedAt: req.body.resolvedAt ? new Date(req.body.resolvedAt) : req.body.resolvedAt,
@@ -1391,6 +1296,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(existing as ChatConversation);
 
     const messages = await svc.listMessages(existing.id, { includeTranscript: false });
     const prompt = buildChatTitlePromptFromMessages(messages as ChatMessage[]);
@@ -1430,7 +1336,8 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
-    if (hasActiveChatGeneration(existing.id)) {
+    const sourceMessageId = req.body.sourceMessageId ?? null;
+    if (!sourceMessageId && hasActiveChatGeneration(existing.id)) {
       throw conflict("Cannot fork a chat while a reply is in progress");
     }
 
@@ -1440,7 +1347,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       sourceConversationId: existing.id,
       orgId: existing.orgId,
       userId,
-      sourceMessageId: req.body.sourceMessageId ?? null,
+      sourceMessageId,
       title: req.body.title,
       createdByUserId: actor.actorType === "user" ? actor.actorId : null,
     });
@@ -1456,7 +1363,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       entityId: forked?.id ?? "unknown",
       details: {
         sourceConversationId: existing.id,
-        sourceMessageId: req.body.sourceMessageId ?? null,
+        sourceMessageId,
         forkRootConversationId: forked?.forkRootConversationId ?? existing.id,
       },
     });
@@ -1471,6 +1378,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(existing as ChatConversation);
     if (hasActiveChatGeneration(existing.id)) {
       if (req.query.cancelActive === "true") {
         cancelAndReleaseActiveChatGeneration(existing.id);
@@ -1478,7 +1386,6 @@ export function chatRoutes(db: Db, storage: StorageService) {
         throw conflict("Cannot delete a chat while a reply is in progress");
       }
     }
-
     const attachments = await svc.listAttachmentsForConversation(existing.id);
     const deleted = await svc.remove(existing.id);
     if (!deleted) {
@@ -1528,6 +1435,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(conversation as ChatConversation);
     const item = await svc.createQueuedMessage({
       orgId: conversation.orgId,
       conversationId: conversation.id,
@@ -1559,6 +1467,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(conversation as ChatConversation);
     if (hasActiveChatGeneration(conversation.id)) {
       throw conflict("Cannot dequeue the next message while a reply is in progress");
     }
@@ -1593,6 +1502,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(conversation as ChatConversation);
     const item = await svc.releaseQueuedMessageClaim({
       conversationId: conversation.id,
       itemId: req.params.itemId as string,
@@ -1607,6 +1517,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(conversation as ChatConversation);
     const item = await svc.updateQueuedMessage({
       conversationId: conversation.id,
       itemId: req.params.itemId as string,
@@ -1622,6 +1533,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(conversation as ChatConversation);
     const parsed = cancelChatQueuedMessageSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: "Invalid queued message cancel request", details: parsed.error.issues });
@@ -1641,6 +1553,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
+    assertChatLocalMutationAllowed(conversation as ChatConversation);
     const active = getActiveChatGeneration(conversation.id);
     const expected = req.body.expectedActiveGenerationId ?? null;
     const result = !active?.generationId
@@ -1670,7 +1583,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Chat conversation not found" });
       return;
     }
-    if (!hasActiveChatGeneration(conversation.id)) {
+    if (conversation.mutability !== "external_bound_chat" && !hasActiveChatGeneration(conversation.id)) {
       await svc.markInterruptedStreamingMessages(conversation.id);
     }
     const includeTranscript = req.query.includeTranscript === "true";
@@ -1704,6 +1617,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
     }
 
     const actor = getActorInfo(req);
+    assertChatLocalMutationAllowed(conversation as ChatConversation);
     if (actor.actorType === "agent") {
       if (req.body.editUserMessageId) {
         res.status(422).json({ error: "Agent-authored chat messages cannot edit operator messages" });
@@ -1753,7 +1667,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
         req.body.editUserMessageId ?? null,
       );
       if (!req.body.editUserMessageId) {
-        startChatTitleGeneration(conversation as ChatConversation, req.body.body);
+        startChatTitleGeneration(conversation as ChatConversation, userMessage);
       }
       const turnContext = turnContextFromUserMessage(userMessage);
       chatObservation = buildChatObservabilityContext(conversation as ChatConversation, {
@@ -1980,6 +1894,7 @@ export function chatRoutes(db: Db, storage: StorageService) {
     operatorProfiles,
     heartbeat,
     assertConversationAccess,
+    assertChatLocalMutationAllowed,
     boardUserId,
     assertCanAssignTasks,
     runSingleFileUpload,

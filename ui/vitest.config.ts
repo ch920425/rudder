@@ -10,5 +10,11 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Several date-window and relative-timestamp tests hardcode expectations
+    // that only hold east of UTC; pin the suite so results do not depend on
+    // the developer machine's timezone.
+    env: {
+      TZ: "UTC",
+    },
   },
 });

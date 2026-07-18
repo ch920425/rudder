@@ -36,11 +36,26 @@ const mockState = vi.hoisted(() => ({
   navigate: vi.fn(),
   setSidebarOpen: vi.fn(),
   requestPermission: vi.fn(),
+  dismissUnreads: vi.fn(),
+  invalidateQueries: vi.fn(),
   pathname: "/dashboard",
   primaryRailPaths: {} as Record<string, string>,
 }));
 
 vi.mock("@tanstack/react-query", () => ({
+  useMutation: (options: {
+    mutationFn: () => Promise<unknown>;
+    onSuccess?: () => Promise<void> | void;
+  }) => ({
+    mutate: vi.fn(async () => {
+      await options.mutationFn();
+      await options.onSuccess?.();
+    }),
+    isPending: false,
+  }),
+  useQueryClient: () => ({
+    invalidateQueries: mockState.invalidateQueries,
+  }),
   useQuery: () => ({
     data: mockState.notificationSettings,
     isLoading: false,
@@ -63,6 +78,12 @@ vi.mock("@/lib/desktop-notification-permission", () => ({
 vi.mock("@/api/instanceSettings", () => ({
   instanceSettingsApi: {
     getNotifications: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/messenger", () => ({
+  messengerApi: {
+    dismissUnreads: mockState.dismissUnreads,
   },
 }));
 
@@ -140,10 +161,12 @@ vi.mock("@/components/ui/dropdown-menu", () => ({
   DropdownMenuItem: ({
     children,
     onClick,
+    disabled,
   }: {
     children: ReactNode;
     onClick?: () => void;
-  }) => <button onClick={onClick}>{children}</button>,
+    disabled?: boolean;
+  }) => <button disabled={disabled} onClick={onClick}>{children}</button>,
   DropdownMenuTrigger: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
 
@@ -181,6 +204,8 @@ beforeEach(() => {
   mockState.pathname = "/dashboard";
   mockState.primaryRailPaths = {};
   mockState.setSidebarOpen.mockReset();
+  mockState.dismissUnreads.mockResolvedValue({ dismissedCount: 4, dismissedThreadKeys: [] });
+  mockState.invalidateQueries.mockReset();
 });
 
 afterEach(() => {
@@ -358,8 +383,8 @@ describe("PrimaryRail active motion indicator", () => {
     await renderPrimaryRail();
 
     const searchButton = document.querySelector('button[aria-label="common.search"]');
-    const dashboardLink = Array.from(document.querySelectorAll("a"))
-      .find((link) => link.textContent?.includes("Dashboard"));
+    const organizationLink = Array.from(document.querySelectorAll("a"))
+      .find((link) => link.textContent?.includes("Organization"));
     const organizationSwitcher = Array.from(document.querySelectorAll("div"))
       .find((element) =>
         element.textContent === "Organization switcher"
@@ -367,7 +392,7 @@ describe("PrimaryRail active motion indicator", () => {
       );
 
     expect(searchButton?.className).toContain("translate-x-[var(--primary-rail-item-shift,0.25rem)]");
-    expect(dashboardLink?.className).toContain("translate-x-[var(--primary-rail-item-shift,0.25rem)]");
+    expect(organizationLink?.className).toContain("translate-x-[var(--primary-rail-item-shift,0.25rem)]");
     expect(organizationSwitcher?.className).toContain("translate-x-[var(--primary-rail-item-shift,0.25rem)]");
   });
 
@@ -390,27 +415,57 @@ describe("PrimaryRail active motion indicator", () => {
     expect(document.querySelector(".rail-create-menu-content")).not.toBeNull();
   });
 
-  it("positions the rail indicator on the active dashboard item", async () => {
+  it("dismisses Messenger unreads from the rail context menu and refreshes Messenger caches", async () => {
+    await renderPrimaryRail();
+
+    const messengerLink = Array.from(document.querySelectorAll("a"))
+      .find((link) => link.textContent?.includes("Messenger"));
+    expect(messengerLink).toBeTruthy();
+
+    await act(async () => {
+      messengerLink!.dispatchEvent(new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 144,
+        clientY: 188,
+      }));
+    });
+
+    const dismissButton = Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent?.includes("Dismiss Unreads"));
+    expect(dismissButton).toBeTruthy();
+
+    await act(async () => {
+      dismissButton!.click();
+      await Promise.resolve();
+    });
+
+    expect(mockState.dismissUnreads).toHaveBeenCalledWith("org-1");
+    expect(mockState.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["sidebar-badges", "org-1"] });
+    expect(mockState.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["messenger", "org-1", "threads", "preview"] });
+  });
+
+  it("positions the rail indicator on the organization item for dashboard routes", async () => {
     await renderPrimaryRail();
 
     const nav = document.querySelector(".motion-rail-nav");
     const indicator = document.querySelector('[data-testid="primary-rail-active-indicator"]');
 
-    expect(nav?.getAttribute("data-active-index")).toBe("1");
+    expect(nav?.getAttribute("data-active-index")).toBe("4");
     expect(indicator).not.toBeNull();
   });
 
-  it("keeps calendar nested under the dashboard rail item", async () => {
+  it("keeps calendar nested under the organization rail item", async () => {
     mockState.pathname = "/dashboard/calendar";
 
     await renderPrimaryRail();
 
     const nav = document.querySelector(".motion-rail-nav");
-    const calendarLink = Array.from(document.querySelectorAll("a"))
-      .find((link) => link.textContent?.includes("Calendar"));
+    const dashboardLink = Array.from(document.querySelectorAll("a"))
+      .find((link) => link.textContent?.includes("Dashboard"));
 
-    expect(nav?.getAttribute("data-active-index")).toBe("1");
-    expect(calendarLink).toBeUndefined();
+    expect(nav?.getAttribute("data-active-index")).toBe("4");
+    expect(dashboardLink).toBeUndefined();
   });
 
   it("moves the rail indicator to issue routes", async () => {
@@ -420,7 +475,7 @@ describe("PrimaryRail active motion indicator", () => {
 
     const nav = document.querySelector(".motion-rail-nav");
 
-    expect(nav?.getAttribute("data-active-index")).toBe("2");
+    expect(nav?.getAttribute("data-active-index")).toBe("1");
   });
 
   it("surfaces Library as a primary rail destination", async () => {
@@ -433,7 +488,7 @@ describe("PrimaryRail active motion indicator", () => {
       .find((link) => link.textContent?.includes("Library"));
 
     expect(libraryLink?.getAttribute("href")).toBe("/library");
-    expect(nav?.getAttribute("data-active-index")).toBe("4");
+    expect(nav?.getAttribute("data-active-index")).toBe("3");
   });
 
   it("keeps the legacy resources route active under Library", async () => {
@@ -443,17 +498,16 @@ describe("PrimaryRail active motion indicator", () => {
 
     const nav = document.querySelector(".motion-rail-nav");
 
-    expect(nav?.getAttribute("data-active-index")).toBe("4");
+    expect(nav?.getAttribute("data-active-index")).toBe("3");
   });
 
   it("uses remembered section paths as primary rail destinations", async () => {
     mockState.primaryRailPaths = {
       messenger: "/messenger/issues/ZST-200",
-      dashboard: "/dashboard/calendar",
       issues: "/issues/ZST-586",
       agents: "/agents/wesley/runs/run-1",
       library: "/library?path=projects%2Frudder",
-      organization: "/projects/rudder/issues",
+      organization: "/dashboard/calendar",
       automations: "/automations/weekly-ci",
     };
 
@@ -463,11 +517,10 @@ describe("PrimaryRail active motion indicator", () => {
     const linkHref = (label: string) => links.find((link) => link.textContent?.includes(label))?.getAttribute("href");
 
     expect(linkHref("Messenger")).toBe("/messenger/issues/ZST-200");
-    expect(linkHref("Dashboard")).toBe("/dashboard/calendar");
     expect(linkHref("Issue")).toBe("/issues/ZST-586");
     expect(linkHref("Agents")).toBe("/agents/wesley/runs/run-1");
     expect(linkHref("Library")).toBe("/library?path=projects%2Frudder");
-    expect(linkHref("Organization")).toBe("/projects/rudder/issues");
+    expect(linkHref("Organization")).toBe("/dashboard/calendar");
     expect(linkHref("Automations")).toBe("/automations/weekly-ci");
   });
 });

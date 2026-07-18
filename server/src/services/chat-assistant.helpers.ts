@@ -27,6 +27,8 @@ import { type AgentRunContextAgent } from "./agent-run-context.js";
 
 export const CHAT_UNSUPPORTED_ADAPTER_TYPES = new Set<AgentRuntimeType>(["process", "http"]);
 export const CHAT_RESULT_SENTINEL_PREFIX = "__RUDDER_RESULT_";
+export const CHAT_RESULT_TEXT_BLOCK_BEGIN = "RUDDER_RESULT_BEGIN";
+export const CHAT_RESULT_TEXT_BLOCK_END = "RUDDER_RESULT_END";
 export const CHAT_ASSISTANT_USER_ERROR_MESSAGE =
   "The assistant hit a system-level issue. Rudder saved the details for diagnostics; retry when ready.";
 export const CHAT_ASSISTANT_RECOVERABLE_FAILURE_MESSAGE =
@@ -135,7 +137,7 @@ export class ChatAssistantStreamError extends Error {
 
 export function recoverableFailureMessage(code: ChatRecoverableFailureCode) {
   if (code === "chat_result_missing_sentinel") {
-    return "The assistant finished without a final Rudder reply. Rudder saved the attempt and transcript; retry when ready.";
+    return "The assistant reply could not be completed. Rudder saved the attempt for diagnostics; retry when ready.";
   }
   if (code === "chat_result_malformed_json") {
     return "The assistant returned an incomplete final reply. Rudder saved the attempt and transcript; retry when ready.";
@@ -147,6 +149,27 @@ export function recoverableFailureMessage(code: ChatRecoverableFailureCode) {
     return "The assistant runtime failed before finishing. Rudder saved the attempt for diagnostics; retry when ready.";
   }
   return CHAT_ASSISTANT_RECOVERABLE_FAILURE_MESSAGE;
+}
+
+export function buildMissingResultSentinelRepairPrompt(input: {
+  resultSentinel: string;
+  priorText: string;
+}) {
+  const priorText = input.priorText.trim();
+  return [
+    "Rudder internal repair request:",
+    "- Your previous chat turn ended without the required Rudder result sentinel.",
+    "- Do not continue the task, browse, inspect files, ask questions, or add new analysis.",
+    "- Re-emit the final user-visible answer from your previous response as the required Rudder result envelope.",
+    `- If the previous response is only plain user-visible text, output exactly ${CHAT_RESULT_TEXT_BLOCK_BEGIN} on its own line, then the final answer body, then ${CHAT_RESULT_TEXT_BLOCK_END} on its own line.`,
+    "- Preserve the original result kind and structuredPayload only when the previous response already contains a valid Rudder result JSON object.",
+    `- For structured non-message results only, output exactly one line that starts with ${input.resultSentinel} followed immediately by JSON.`,
+    "- Structured JSON shape: {\"kind\":\"ask_user|issue_proposal|operation_proposal|automation_create\",\"body\":\"<final answer>\",\"structuredPayload\":object}",
+    "- Do not output anything before or after the result envelope.",
+    "",
+    "Previous response text:",
+    priorText || "(empty)",
+  ].join("\n");
 }
 
 export function safeTrim(value: string | null | undefined) {
@@ -461,16 +484,29 @@ export function buildBaseSystemPromptSections(runtimeSource: ResolvedChatRuntime
     "Use result kind 'message' for clarification, summaries, and small requests that can stay in chat.",
     "Use result kind 'ask_user' only when one to three short structured questions are blocked on the user's decision before the conversation can continue safely.",
     "For ask_user, each requestUserInput question id must be unique, and option ids must be unique within their question. Set question selectionMode to 'multiple' only when the user can choose more than one option; omit it for normal single-choice questions.",
-    "Use result kind 'issue_proposal' for larger work that should become an issue.",
+    "Use result kind 'issue_proposal' only when the latest operator-authored user request explicitly asks for creating an issue, converting the chat to an issue, or drafting an issue proposal. Do not emit issue_proposal just because work is large, durable, assignable, or issue-shaped.",
     "For issue_proposal, include exactly one owner decision in structuredPayload.issueProposal: either assigneeAgentId/assigneeUserId for the proposed owner, or assigneeUnassignedReason explaining why the issue should intentionally remain unassigned. Do not leave ownership implicit. Do not default to the selected chat agent unless that agent should actually own execution.",
     "Issue proposals create To Do issues by default. Omit status for the normal runnable default; set status to 'backlog' only when the issue should intentionally wait and not be picked up by agents yet.",
     "Use result kind 'automation_create' only when the latest operator-authored user request clearly asks the selected agent to set up recurring automatic work and the schedule, assignee, and output are clear. Never use automation_create for automation-run input messages.",
     "For automation_create, include structuredPayload.automationCreate with title, instructions, schedule.cronExpression, and schedule.timezone. Omit assigneeAgentId to assign the automation to the selected chat agent. Use outputMode 'track_issue' so each run creates reviewable board-tracked work.",
     "Reply in two phases.",
     "Phase 1: while you work, write concise progress updates in Markdown with no JSON fences. These are process transcript entries, not the final answer.",
-    `Phase 2: on a new line, emit exactly ${resultSentinel} followed immediately by one JSON object. The JSON body is the final user-visible answer.`,
-    "Do not output anything after that JSON object.",
+    `Phase 2 for ordinary message replies: emit ${CHAT_RESULT_TEXT_BLOCK_BEGIN} on its own line, then the final user-visible answer body only, then ${CHAT_RESULT_TEXT_BLOCK_END} on its own line.`,
+    `Phase 2 for ask_user, issue_proposal, operation_proposal, or automation_create replies: emit exactly ${resultSentinel} followed immediately by one JSON object.`,
+    `Do not output anything after ${CHAT_RESULT_TEXT_BLOCK_END} or after the JSON object.`,
   ];
+}
+
+export function buildTerminalResultEnvelopePromptSection(resultSentinel: string) {
+  return [
+    "Final Rudder result reminder:",
+    "For an ordinary message reply, end this chat turn with this exact shape:",
+    CHAT_RESULT_TEXT_BLOCK_BEGIN,
+    "<final answer body only>",
+    CHAT_RESULT_TEXT_BLOCK_END,
+    `Only use ${resultSentinel} plus JSON when the result kind is ask_user, issue_proposal, operation_proposal, or automation_create.`,
+    `Do not write anything after ${CHAT_RESULT_TEXT_BLOCK_END} or after the JSON object.`,
+  ].join("\n");
 }
 
 export function buildPlanModePromptSection() {
@@ -485,10 +521,10 @@ export function buildPlanModePromptSection() {
 
 export function buildResponseSchemaPromptSection(planMode: boolean) {
   return [
-    "JSON shape:",
+    "Structured JSON shape only for ask_user, issue_proposal, operation_proposal, or automation_create replies:",
     JSON.stringify(
       {
-        kind: "message",
+        kind: "ask_user|issue_proposal|operation_proposal|automation_create",
         body: "final user-visible answer only, not progress updates",
         structuredPayload: {
           summary: "optional short summary",
@@ -858,6 +894,7 @@ export function buildConversationPrompt(
     ...(currentUserAttachmentSection ? [currentUserAttachmentSection] : []),
     "Conversation input:",
     buildPrompt(input, attachmentReferences),
+    buildTerminalResultEnvelopePromptSection(resultSentinel),
   ].join("\n\n");
 }
 
@@ -1142,12 +1179,37 @@ export function parseAssistantEnvelope(rawText: string, resultSentinel: string) 
   };
 }
 
+export function parseAssistantTextBlock(rawText: string) {
+  const beginIndex = rawText.indexOf(CHAT_RESULT_TEXT_BLOCK_BEGIN);
+  if (beginIndex === -1) return null;
+
+  const bodyStart = beginIndex + CHAT_RESULT_TEXT_BLOCK_BEGIN.length;
+  const endIndex = rawText.indexOf(CHAT_RESULT_TEXT_BLOCK_END, bodyStart);
+  if (endIndex === -1) return null;
+
+  const visibleBody = rawText.slice(0, beginIndex).trim();
+  const body = safeTrim(rawText.slice(bodyStart, endIndex));
+  if (!body) return null;
+  return {
+    visibleBody,
+    body,
+  };
+}
+
 export function parseCompletedAssistantReply(
   rawText: string,
   resultSentinel: string,
   options: { requireSentinel?: boolean } = {},
 ): ChatAssistantResult {
   const enveloped = parseAssistantEnvelope(rawText, resultSentinel);
+  const textBlock = parseAssistantTextBlock(rawText);
+  if (textBlock) {
+    return {
+      kind: "message",
+      body: textBlock.body,
+      structuredPayload: null,
+    };
+  }
   if (options.requireSentinel && !enveloped.usedSentinel) {
     throw new Error("Chat adapter completed without the required Rudder result sentinel");
   }
@@ -1177,10 +1239,14 @@ export function parseCompletedAssistantReply(
 }
 
 export function partialBodyFromRawAssistantText(rawText: string, resultSentinel: string) {
-  return safeTrim(parseAssistantEnvelope(rawText, resultSentinel).visibleBody) ?? "";
+  return safeTrim(parseAssistantTextBlock(rawText)?.visibleBody)
+    ?? safeTrim(parseAssistantEnvelope(rawText, resultSentinel).visibleBody)
+    ?? "";
 }
 
 export function finalBodyFromRawAssistantText(rawText: string, resultSentinel: string) {
+  const textBlock = parseAssistantTextBlock(rawText);
+  if (textBlock) return textBlock.body;
   const enveloped = parseAssistantEnvelope(rawText, resultSentinel);
   if (!enveloped.usedSentinel || !enveloped.jsonPayload) return "";
   const body = typeof enveloped.jsonPayload.body === "string" ? enveloped.jsonPayload.body : "";

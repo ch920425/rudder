@@ -16,12 +16,14 @@ import {
   applyPendingMigrations,
   chatContextLinks,
   chatConversations,
+  chatGenerations,
   chatMessages,
   createDb,
   ensurePostgresDatabase,
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
+  organizationIntelligenceProfiles,
   organizationMemberships,
   organizationSecretVersions,
   organizationSecrets,
@@ -40,15 +42,19 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { errorHandler } from "../middleware/index.js";
 import { integrationRoutes } from "../routes/integrations.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
+import { claimChatGeneration, clearActiveChatGenerationsForTest } from "../services/chat-generation-locks.js";
+import { chatService } from "../services/chats.js";
 import { agentIntegrationService } from "../services/integrations/agent-integrations.js";
 import { feishuCallbackCredentialService } from "../services/integrations/feishu/callback-credentials.js";
 import { createFeishuInboundDispatcherDbDeps } from "../services/integrations/feishu/inbound-dispatcher-db.js";
 import {
   dispatchFeishuInboundMessage,
+  parseFeishuQuickCommand,
   type FeishuInboundMessage,
 } from "../services/integrations/feishu/inbound-dispatcher.js";
 import { isFeishuLongConnectionEnabled } from "../services/integrations/feishu/runtime-registry.js";
 import {
+  createFeishuRestOutboundSender,
   dispatchFeishuNormalizedMessage,
   feishuIntegrationRuntimeService,
   feishuRuntimePayloadFromNormalizedMessage,
@@ -171,7 +177,30 @@ function createRouteApp(db: ReturnType<typeof createDb>, actor: Record<string, u
   return app;
 }
 
+async function waitUntil(assertion: () => void | Promise<void>, timeoutMs = 1000) {
+  const startedAt = Date.now();
+  let lastError: unknown;
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      await assertion();
+      return;
+    } catch (error) {
+      lastError = error;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  throw lastError;
+}
+
 describe("Feishu inbound dispatcher DB deps", () => {
+  it("parses repeated Feishu quick command text without matching command prefixes", () => {
+    expect(parseFeishuQuickCommand("/stop")).toEqual({ kind: "stop" });
+    expect(parseFeishuQuickCommand("/stop/stop")).toEqual({ kind: "stop" });
+    expect(parseFeishuQuickCommand("/stopit")).toBeNull();
+    expect(parseFeishuQuickCommand("/new/new")).toEqual({ kind: "new" });
+    expect(parseFeishuQuickCommand("/newton")).toBeNull();
+  });
+
   let db!: ReturnType<typeof createDb>;
   let instance: EmbeddedPostgresInstance | null = null;
   let dataDir = "";
@@ -184,6 +213,7 @@ describe("Feishu inbound dispatcher DB deps", () => {
   }, 20_000);
 
   afterEach(async () => {
+    clearActiveChatGenerationsForTest();
     await db.delete(agentIntegrationOutboundMessages);
     await db.delete(agentIntegrationInboundAudit);
     await db.delete(agentIntegrationInboundDedup);
@@ -192,12 +222,14 @@ describe("Feishu inbound dispatcher DB deps", () => {
     await db.delete(agentIntegrationUserBindings);
     await db.delete(chatContextLinks);
     await db.delete(chatMessages);
+    await db.delete(chatGenerations);
     await db.delete(heartbeatRunEvents);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(chatConversations);
     await db.delete(issues);
     await db.delete(agentIntegrations);
+    await db.delete(organizationIntelligenceProfiles);
     await db.delete(organizationSecretVersions);
     await db.delete(organizationSecrets);
     await db.delete(organizationMemberships);
@@ -476,7 +508,7 @@ describe("Feishu inbound dispatcher DB deps", () => {
     expect(result.issueId).toEqual(expect.any(String));
     expect(result.runId).toEqual(expect.any(String));
 
-    const messages = await db.select().from(chatMessages);
+    const messages = await db.select().from(chatMessages).orderBy(chatMessages.createdAt, chatMessages.id);
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({
       orgId: seeded.orgId,
@@ -491,6 +523,8 @@ describe("Feishu inbound dispatcher DB deps", () => {
       integrationId: seeded.integrationId,
       externalMessageId: "om_accept",
     });
+    const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.id, result.conversationId));
+    expect(conversation?.title).toBe("/issue Fix Feishu inbox");
 
     const [issue] = await db.select().from(issues).where(eq(issues.id, result.issueId!));
     expect(issue).toMatchObject({
@@ -505,7 +539,15 @@ describe("Feishu inbound dispatcher DB deps", () => {
 
     await expect(db.select().from(agentIntegrationInboundDedup)).resolves.toHaveLength(1);
     await expect(db.select().from(agentIntegrationChatBindings)).resolves.toHaveLength(1);
-    await expect(db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, result.runId!))).resolves.toHaveLength(1);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, result.runId!));
+    expect(run?.contextSnapshot).toMatchObject({
+      source: "agent_integration",
+      provider: "feishu",
+      integrationId: seeded.integrationId,
+      externalChatId: event.chatId,
+      externalChatType: event.chatType,
+      externalMessageId: event.messageId,
+    });
     const [outbound] = await db.select().from(agentIntegrationOutboundMessages);
     expect(outbound).toMatchObject({
       orgId: seeded.orgId,
@@ -523,6 +565,312 @@ describe("Feishu inbound dispatcher DB deps", () => {
       externalMessageId: null,
       text: `已写入 Rudder Messenger，并开始处理（issue=${result.issueId}, run=${result.runId}）。`,
     });
+  });
+
+  it("handles the Feishu /new quick command by switching the external chat to a fresh Rudder conversation", async () => {
+    const seeded = await seedIntegration();
+    const deps = createFeishuInboundDispatcherDbDeps(db, { startTitleGeneration: false });
+    const first = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_before_new",
+        eventId: "event_before_new",
+        body: "keep this in the first session",
+      }),
+      deps,
+    );
+    expect(first.status).toBe("accepted");
+    if (first.status !== "accepted") throw new Error("Expected first message to be accepted");
+
+    const result = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_new_command",
+        eventId: "event_new_command",
+        body: "/new",
+        commandBody: "/new",
+      }),
+      deps,
+    );
+
+    expect(result.status).toBe("quick_command");
+    if (result.status !== "quick_command") throw new Error("Expected quick_command result");
+    expect(result.command).toBe("new");
+    expect(result.conversationId).not.toBe(first.conversationId);
+    expect(result.outbound).toMatchObject({
+      externalChatId: "oc_chat",
+      text: "New session started.",
+    });
+
+    const [binding] = await db.select().from(agentIntegrationChatBindings);
+    expect(binding).toMatchObject({
+      integrationId: seeded.integrationId,
+      externalChatId: "oc_chat",
+      conversationId: result.conversationId,
+    });
+
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({
+      conversationId: message.conversationId,
+      role: message.role,
+      kind: message.kind,
+      body: message.body,
+    }))).toEqual([
+      {
+        conversationId: first.conversationId,
+        role: "user",
+        kind: "message",
+        body: "keep this in the first session",
+      },
+      {
+        conversationId: first.conversationId,
+        role: "system",
+        kind: "system_event",
+        body: "New Feishu session started.",
+      },
+    ]);
+    await expect(db.select().from(heartbeatRuns)).resolves.toHaveLength(1);
+    await expect(db.select().from(agentIntegrationOutboundMessages)).resolves.toHaveLength(1);
+
+    const next = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_after_new",
+        eventId: "event_after_new",
+        body: "first message in the new session",
+      }),
+      deps,
+    );
+    expect(next.status).toBe("accepted");
+    if (next.status !== "accepted") throw new Error("Expected next message to be accepted");
+    expect(next.conversationId).toBe(result.conversationId);
+    const [nextConversation] = await db.select().from(chatConversations).where(eq(chatConversations.id, next.conversationId));
+    expect(nextConversation?.title).toBe("New chat");
+  });
+
+  it("serializes concurrent Feishu /new quick commands without orphaning acknowledged sessions", async () => {
+    const seeded = await seedIntegration();
+    const deps = createFeishuInboundDispatcherDbDeps(db, { startTitleGeneration: false });
+    const first = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_concurrent_new_seed",
+        eventId: "event_concurrent_new_seed",
+        body: "seed the original session",
+      }),
+      deps,
+    );
+    expect(first.status).toBe("accepted");
+    if (first.status !== "accepted") throw new Error("Expected first message to be accepted");
+
+    const [newOne, newTwo] = await Promise.all([
+      dispatchFeishuInboundMessage(
+        inboundEvent({
+          messageId: "om_concurrent_new_1",
+          eventId: "event_concurrent_new_1",
+          body: "/new",
+          commandBody: "/new",
+        }),
+        deps,
+      ),
+      dispatchFeishuInboundMessage(
+        inboundEvent({
+          messageId: "om_concurrent_new_2",
+          eventId: "event_concurrent_new_2",
+          body: "/new",
+          commandBody: "/new",
+        }),
+        deps,
+      ),
+    ]);
+
+    expect(newOne.status).toBe("quick_command");
+    expect(newTwo.status).toBe("quick_command");
+    if (newOne.status !== "quick_command" || newTwo.status !== "quick_command") {
+      throw new Error("Expected both /new commands to be handled");
+    }
+    expect(newOne.command).toBe("new");
+    expect(newTwo.command).toBe("new");
+    expect(newOne.conversationId).not.toBe(first.conversationId);
+    expect(newTwo.conversationId).not.toBe(first.conversationId);
+    expect(newOne.conversationId).not.toBe(newTwo.conversationId);
+
+    const [binding] = await db.select().from(agentIntegrationChatBindings);
+    expect(binding).toMatchObject({
+      integrationId: seeded.integrationId,
+      externalChatId: "oc_chat",
+    });
+    expect([newOne.conversationId, newTwo.conversationId]).toContain(binding?.conversationId);
+
+    const messages = await db.select().from(chatMessages);
+    expect(messages.filter((message) => message.role === "user").map((message) => message.body)).toEqual([
+      "seed the original session",
+    ]);
+    expect(messages.filter((message) => message.kind === "system_event").map((message) => message.body)).toEqual([
+      "New Feishu session started.",
+      "New Feishu session started.",
+    ]);
+    const conversations = await db.select().from(chatConversations);
+    expect(conversations.map((conversation) => conversation.id).sort()).toEqual([
+      first.conversationId,
+      newOne.conversationId,
+      newTwo.conversationId,
+    ].sort());
+  });
+
+  it("generates Feishu chat titles through the same fallback and lightweight replacement flow as normal chat", async () => {
+    const seeded = await seedIntegration();
+    await db.insert(organizationIntelligenceProfiles).values({
+      orgId: seeded.orgId,
+      purpose: "lightweight",
+      agentRuntimeType: "process",
+      agentRuntimeConfig: {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('Feishu release debug')"],
+        timeoutSec: 5,
+      },
+      status: "configured",
+    });
+    const deps = createFeishuInboundDispatcherDbDeps(db);
+
+    const result = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_title_generation",
+        eventId: "event_title_generation",
+        body: "Help me debug the release failure from Feishu",
+      }),
+      deps,
+    );
+
+    expect(result.status).toBe("accepted");
+    if (result.status !== "accepted") throw new Error("Expected accepted result");
+    await waitUntil(async () => {
+      const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.id, result.conversationId));
+      expect(conversation?.title).toBe("Feishu release debug");
+    });
+  });
+
+  it("handles the Feishu /stop quick command without appending it as a user prompt", async () => {
+    const seeded = await seedIntegration();
+    const accepted = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_before_stop",
+        eventId: "event_before_stop",
+        body: "start a session",
+      }),
+      createFeishuInboundDispatcherDbDeps(db),
+    );
+    expect(accepted.status).toBe("accepted");
+    if (accepted.status !== "accepted") throw new Error("Expected accepted result");
+
+    const generation = await chatService(db).createGeneration(seeded.orgId, accepted.conversationId);
+    const release = claimChatGeneration(accepted.conversationId, new AbortController(), generation.id);
+    expect(release).toEqual(expect.any(Function));
+
+    const result = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_stop_command",
+        eventId: "event_stop_command",
+        body: "/stop",
+        commandBody: "/stop",
+      }),
+      createFeishuInboundDispatcherDbDeps(db),
+    );
+
+    expect(result.status).toBe("quick_command");
+    if (result.status !== "quick_command") throw new Error("Expected quick_command result");
+    expect(result.command).toBe("stop");
+    expect(result.conversationId).toBe(accepted.conversationId);
+    expect(result.runId).toBeNull();
+    expect(result.outbound.text).toBe("Stop requested.");
+
+    const [updatedGeneration] = await db.select().from(chatGenerations).where(eq(chatGenerations.id, generation.id));
+    expect(updatedGeneration).toMatchObject({
+      status: "stopped",
+      terminalReason: "stopped",
+    });
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "user", kind: "message", body: "start a session" },
+      { role: "system", kind: "system_event", body: "Feishu session stop requested." },
+    ]);
+    await expect(db.select().from(heartbeatRuns)).resolves.toHaveLength(1);
+  });
+
+  it("handles repeated Feishu /stop quick command text without appending it as a user prompt", async () => {
+    const seeded = await seedIntegration();
+    const accepted = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_before_repeated_stop",
+        eventId: "event_before_repeated_stop",
+        body: "start a session before a repeated stop command",
+      }),
+      createFeishuInboundDispatcherDbDeps(db),
+    );
+    expect(accepted.status).toBe("accepted");
+    if (accepted.status !== "accepted") throw new Error("Expected accepted result");
+
+    const generation = await chatService(db).createGeneration(seeded.orgId, accepted.conversationId);
+    const release = claimChatGeneration(accepted.conversationId, new AbortController(), generation.id);
+    expect(release).toEqual(expect.any(Function));
+
+    const result = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_repeated_stop_command",
+        eventId: "event_repeated_stop_command",
+        body: "/stop/stop",
+        commandBody: "/stop/stop",
+      }),
+      createFeishuInboundDispatcherDbDeps(db),
+    );
+
+    expect(result.status).toBe("quick_command");
+    if (result.status !== "quick_command") throw new Error("Expected quick_command result");
+    expect(result.command).toBe("stop");
+    expect(result.outbound.text).toBe("Stop requested.");
+
+    const [updatedGeneration] = await db.select().from(chatGenerations).where(eq(chatGenerations.id, generation.id));
+    expect(updatedGeneration).toMatchObject({
+      status: "stopped",
+      terminalReason: "stopped",
+    });
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "user", kind: "message", body: "start a session before a repeated stop command" },
+      { role: "system", kind: "system_event", body: "Feishu session stop requested." },
+    ]);
+  });
+
+  it("does not claim Feishu /stop success for a stale DB-only active generation", async () => {
+    const seeded = await seedIntegration();
+    const accepted = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_before_stale_stop",
+        eventId: "event_before_stale_stop",
+        body: "start a session with stale DB generation",
+      }),
+      createFeishuInboundDispatcherDbDeps(db),
+    );
+    expect(accepted.status).toBe("accepted");
+    if (accepted.status !== "accepted") throw new Error("Expected accepted result");
+
+    const generation = await chatService(db).createGeneration(seeded.orgId, accepted.conversationId);
+    const result = await dispatchFeishuInboundMessage(
+      inboundEvent({
+        messageId: "om_stale_stop_command",
+        eventId: "event_stale_stop_command",
+        body: "/stop",
+        commandBody: "/stop",
+      }),
+      createFeishuInboundDispatcherDbDeps(db),
+    );
+
+    expect(result.status).toBe("quick_command");
+    if (result.status !== "quick_command") throw new Error("Expected quick_command result");
+    expect(result.outbound.text).toBe("No active reply to stop.");
+    const [updatedGeneration] = await db.select().from(chatGenerations).where(eq(chatGenerations.id, generation.id));
+    expect(updatedGeneration?.status).toBe("active");
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "user", kind: "message", body: "start a session with stale DB generation" },
+      { role: "system", kind: "system_event", body: "No active Feishu reply to stop." },
+    ]);
   });
 
   it("drives the mock inbound route through DB-backed Messenger issue run and outbound writes", async () => {
@@ -760,12 +1108,623 @@ describe("Feishu inbound dispatcher DB deps", () => {
 
     await expect(runtime.start()).resolves.toEqual({ started: 1 });
     expect(onEvent).toEqual(expect.any(Function));
-    expect(sent).toEqual([{ chatId: "oc_sdk_chat", text: "Rudder Feishu reply" }]);
+    await waitUntil(() => {
+      expect(sent).toEqual([{ chatId: "oc_sdk_chat", text: "Rudder Feishu reply" }]);
+    });
     const messages = await db.select().from(chatMessages);
     expect(messages.map((message) => ({ role: message.role, body: message.body }))).toEqual([
       { role: "user", body: "hello from sdk channel" },
       { role: "assistant", body: "Rudder Feishu reply" },
     ]);
+  });
+
+  it("responds to Feishu quick commands without invoking the assistant runtime", async () => {
+    const seeded = await seedIntegration({
+      credentialValue: JSON.stringify({ appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" }),
+    });
+    const sent: Array<{ chatId: string; text: string; conversationId?: string | null; chatMessageId?: string | null }> = [];
+    const sender: FeishuOutboundSender = {
+      sendText: async (input) => {
+        sent.push({
+          chatId: input.chatId,
+          text: input.text,
+        });
+        return { messageId: "om_new_ack" };
+      },
+    };
+    const streamChatAssistantReply = vi.fn(async () => ({
+      outcome: "completed" as const,
+      partialBody: "should not run",
+      replyingAgentId: seeded.agentId,
+      reply: {
+        kind: "message" as const,
+        body: "should not run",
+        structuredPayload: null,
+        replyingAgentId: seeded.agentId,
+      },
+    }));
+    const runtime = feishuIntegrationRuntimeService(db, {
+      sender,
+      assistant: { streamChatAssistantReply },
+    });
+
+    const result = await runtime.handleEvent(
+      {
+        id: seeded.integrationId,
+        orgId: seeded.orgId,
+        agentId: seeded.agentId,
+        providerRegion: "feishu_cn",
+        appCredentialSecretId: seeded.secretId,
+        externalAppId: "cli_a_feishu_app",
+        externalBotOpenId: "ou_bot",
+      },
+      { appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" },
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_new_command",
+        messageId: "om_runtime_new_command",
+        chatId: "oc_runtime_new",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "/new",
+        commandBody: "/new",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+
+    expect(result.status).toBe("quick_command");
+    expect(streamChatAssistantReply).not.toHaveBeenCalled();
+    expect(sent).toEqual([{ chatId: "oc_runtime_new", text: "New session started." }]);
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "system", kind: "system_event", body: "New Feishu session started." },
+    ]);
+    const [outbound] = await db.select().from(agentIntegrationOutboundMessages);
+    expect(outbound).toMatchObject({
+      orgId: seeded.orgId,
+      integrationId: seeded.integrationId,
+      externalChatId: "oc_runtime_new",
+      externalMessageId: "om_new_ack",
+      status: "final",
+      conversationId: result.conversationId,
+      chatMessageId: null,
+    });
+  });
+
+  it("stops an active Feishu runtime assistant reply through the /stop quick command", async () => {
+    const seeded = await seedIntegration({
+      credentialValue: JSON.stringify({ appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" }),
+    });
+    const sent: Array<{ chatId: string; text: string }> = [];
+    let runningReplyStarted: (() => void) | null = null;
+    let stopReply: (() => void) | null = null;
+    let observedSignal: AbortSignal | null = null;
+    const runningReplyStartedPromise = new Promise<void>((resolve) => {
+      runningReplyStarted = resolve;
+    });
+    const stopReplyPromise = new Promise<void>((resolve) => {
+      stopReply = resolve;
+    });
+    const sender: FeishuOutboundSender = {
+      sendText: async (input) => {
+        sent.push({ chatId: input.chatId, text: input.text });
+        return { messageId: `om_sent_${sent.length}` };
+      },
+    };
+    const runtime = feishuIntegrationRuntimeService(db, {
+      sender,
+      assistant: {
+        streamChatAssistantReply: async (input) => {
+          observedSignal = input.abortSignal ?? null;
+          input.abortSignal?.addEventListener("abort", () => {
+            stopReply?.();
+          }, { once: true });
+          runningReplyStarted?.();
+          await stopReplyPromise;
+          return {
+            outcome: "stopped",
+            partialBody: "",
+            replyingAgentId: seeded.agentId,
+          };
+        },
+      },
+    });
+
+    const integration = {
+      id: seeded.integrationId,
+      orgId: seeded.orgId,
+      agentId: seeded.agentId,
+      providerRegion: "feishu_cn" as const,
+      appCredentialSecretId: seeded.secretId,
+      externalAppId: "cli_a_feishu_app",
+      externalBotOpenId: "ou_bot",
+    };
+    const credential = { appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" };
+    const acceptedPromise = runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_stop_before",
+        messageId: "om_runtime_stop_before",
+        chatId: "oc_runtime_stop",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "please start a long reply",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    await runningReplyStartedPromise;
+    expect(observedSignal?.aborted).toBe(false);
+
+    const stopResult = await runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_stop_command",
+        messageId: "om_runtime_stop_command",
+        chatId: "oc_runtime_stop",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "/stop",
+        commandBody: "/stop",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    await expect(acceptedPromise).resolves.toMatchObject({ status: "accepted" });
+
+    expect(stopResult.status).toBe("quick_command");
+    expect(observedSignal?.aborted).toBe(true);
+    expect(sent).toEqual([{ chatId: "oc_runtime_stop", text: "Stop requested." }]);
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "user", kind: "message", body: "please start a long reply" },
+      { role: "system", kind: "system_event", body: "Feishu session stop requested." },
+    ]);
+    const [generation] = await db.select().from(chatGenerations);
+    expect(generation).toMatchObject({
+      status: "stopped",
+      terminalReason: "stopped",
+    });
+    const outbounds = await db.select().from(agentIntegrationOutboundMessages);
+    expect(outbounds).toHaveLength(1);
+    expect(outbounds[0]).toMatchObject({
+      externalChatId: "oc_runtime_stop",
+      externalMessageId: "om_sent_1",
+      status: "final",
+      runId: null,
+    });
+  });
+
+  it("stops a Feishu runtime reply while it is accepted but not yet generating", async () => {
+    const seeded = await seedIntegration({
+      credentialValue: JSON.stringify({ appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" }),
+    });
+    const sent: Array<{ chatId: string; text: string }> = [];
+    let releaseWorkingReaction!: () => void;
+    let markWorkingReactionStarted!: () => void;
+    const workingReactionStarted = new Promise<void>((resolve) => {
+      markWorkingReactionStarted = resolve;
+    });
+    let observedSignal: AbortSignal | null = null;
+    const sender: FeishuOutboundSender = {
+      sendText: async (input) => {
+        sent.push({ chatId: input.chatId, text: input.text });
+        return { messageId: `om_pending_stop_sent_${sent.length}` };
+      },
+      addReaction: async () => {
+        markWorkingReactionStarted();
+        await new Promise<void>((resolve) => {
+          releaseWorkingReaction = resolve;
+        });
+        return { reactionId: "reaction-1" };
+      },
+      removeReaction: async () => undefined,
+    };
+    const runtime = feishuIntegrationRuntimeService(db, {
+      sender,
+      assistant: {
+        streamChatAssistantReply: async (input) => {
+          observedSignal = input.abortSignal ?? null;
+          return {
+            outcome: input.abortSignal?.aborted ? "stopped" : "completed",
+            partialBody: "",
+            replyingAgentId: seeded.agentId,
+            reply: {
+              kind: "message",
+              body: "This should not be sent after stop.",
+              structuredPayload: null,
+              replyingAgentId: seeded.agentId,
+            },
+          };
+        },
+      },
+    });
+
+    const integration = {
+      id: seeded.integrationId,
+      orgId: seeded.orgId,
+      agentId: seeded.agentId,
+      providerRegion: "feishu_cn" as const,
+      appCredentialSecretId: seeded.secretId,
+      externalAppId: "cli_a_feishu_app",
+      externalBotOpenId: "ou_bot",
+    };
+    const credential = { appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" };
+    const acceptedPromise = runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_pending_stop_before",
+        messageId: "om_runtime_pending_stop_before",
+        chatId: "oc_runtime_pending_stop",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "please start a reply that I will stop immediately",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    await workingReactionStarted;
+
+    const stopResult = await runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_pending_stop_command",
+        messageId: "om_runtime_pending_stop_command",
+        chatId: "oc_runtime_pending_stop",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "/stop",
+        commandBody: "/stop",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    releaseWorkingReaction();
+    await expect(acceptedPromise).resolves.toMatchObject({ status: "accepted" });
+
+    expect(stopResult.status).toBe("quick_command");
+    await waitUntil(() => {
+      expect(observedSignal?.aborted).toBe(true);
+    });
+    expect(sent).toEqual([{ chatId: "oc_runtime_pending_stop", text: "Stop requested." }]);
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "user", kind: "message", body: "please start a reply that I will stop immediately" },
+      { role: "system", kind: "system_event", body: "Feishu session stop requested." },
+    ]);
+    const [generation] = await db.select().from(chatGenerations);
+    expect(generation).toMatchObject({
+      status: "stopped",
+      terminalReason: "stopped",
+    });
+    await expect(db.select().from(agentIntegrationOutboundMessages)).resolves.toHaveLength(1);
+  });
+
+  it("returns from accepted Feishu runtime events before the assistant reply finishes so /stop is not queued behind it", async () => {
+    const seeded = await seedIntegration({
+      credentialValue: JSON.stringify({ appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" }),
+    });
+    const sent: Array<{ chatId: string; text: string }> = [];
+    let releaseAssistant!: () => void;
+    let observedSignal: AbortSignal | null = null;
+    let markAssistantStarted!: () => void;
+    const actualAssistantStarted = new Promise<void>((resolve) => {
+      markAssistantStarted = resolve;
+    });
+    const sender: FeishuOutboundSender = {
+      sendText: async (input) => {
+        sent.push({ chatId: input.chatId, text: input.text });
+        return { messageId: `om_nonblocking_stop_sent_${sent.length}` };
+      },
+    };
+    const runtime = feishuIntegrationRuntimeService(db, {
+      sender,
+      assistant: {
+        streamChatAssistantReply: async (input) => {
+          observedSignal = input.abortSignal ?? null;
+          markAssistantStarted();
+          await new Promise<void>((release) => {
+            releaseAssistant = release;
+          });
+          return {
+            outcome: "completed",
+            partialBody: "Reply that should not complete before stop",
+            replyingAgentId: seeded.agentId,
+            reply: {
+              kind: "message",
+              body: "Reply that should not complete before stop",
+              structuredPayload: null,
+              replyingAgentId: seeded.agentId,
+            },
+          };
+        },
+      },
+    });
+
+    const integration = {
+      id: seeded.integrationId,
+      orgId: seeded.orgId,
+      agentId: seeded.agentId,
+      providerRegion: "feishu_cn" as const,
+      appCredentialSecretId: seeded.secretId,
+      externalAppId: "cli_a_feishu_app",
+      externalBotOpenId: "ou_bot",
+    };
+    const credential = { appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" };
+    const acceptedPromise = runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_nonblocking_stop_before",
+        messageId: "om_runtime_nonblocking_stop_before",
+        chatId: "oc_runtime_nonblocking_stop",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "please start a reply that I will stop before it completes",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    await actualAssistantStarted;
+    await expect(acceptedPromise).resolves.toMatchObject({ status: "accepted" });
+
+    const stopResult = await runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_nonblocking_stop_command",
+        messageId: "om_runtime_nonblocking_stop_command",
+        chatId: "oc_runtime_nonblocking_stop",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "/stop",
+        commandBody: "/stop",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    expect(stopResult).toMatchObject({ status: "quick_command" });
+    releaseAssistant();
+    await waitUntil(() => {
+      expect(observedSignal?.aborted).toBe(true);
+    });
+    await waitUntil(async () => {
+      const [generation] = await db.select().from(chatGenerations);
+      expect(generation).toMatchObject({
+        status: "stopped",
+        terminalReason: "stopped",
+      });
+    });
+    expect(sent).toEqual([{ chatId: "oc_runtime_nonblocking_stop", text: "Stop requested." }]);
+
+    const messages = await db.select().from(chatMessages);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "user", kind: "message", body: "please start a reply that I will stop before it completes" },
+      { role: "system", kind: "system_event", body: "Feishu session stop requested." },
+    ]);
+  });
+
+  it("does not persist or send an assistant reply when /stop lands after reply persistence but before outbound send", async () => {
+    const seeded = await seedIntegration({
+      credentialValue: JSON.stringify({ appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" }),
+    });
+    const sent: Array<{ chatId: string; text: string }> = [];
+    let runtime!: ReturnType<typeof feishuIntegrationRuntimeService>;
+    const integration = {
+      id: seeded.integrationId,
+      orgId: seeded.orgId,
+      agentId: seeded.agentId,
+      providerRegion: "feishu_cn" as const,
+      appCredentialSecretId: seeded.secretId,
+      externalAppId: "cli_a_feishu_app",
+      externalBotOpenId: "ou_bot",
+    };
+    const credential = { appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" };
+    const sender: FeishuOutboundSender = {
+      sendText: async (input) => {
+        if (input.text === "Reply that should be cancelled before outbound send") {
+          const stopResult = await runtime.handleEvent(
+            integration,
+            credential,
+            {
+              appId: "cli_a_feishu_app",
+              botOpenId: "ou_bot",
+              eventId: "event_runtime_presend_stop_command",
+              messageId: "om_runtime_presend_stop_command",
+              chatId: "oc_runtime_presend_stop",
+              chatType: "p2p",
+              senderOpenId: "ou_sender",
+              senderUnionId: "on_sender",
+              body: "/stop",
+              commandBody: "/stop",
+              addressedToBot: true,
+              messageType: "text",
+            },
+          );
+          expect(stopResult).toMatchObject({ status: "quick_command" });
+          throw new Error("assistant reply send should have been cancelled before sender.sendText");
+        }
+        sent.push({ chatId: input.chatId, text: input.text });
+        return { messageId: `om_presend_stop_sent_${sent.length}` };
+      },
+    };
+    runtime = feishuIntegrationRuntimeService(db, {
+      sender,
+      assistant: {
+        streamChatAssistantReply: async () => ({
+          outcome: "completed",
+          partialBody: "Reply that should be cancelled before outbound send",
+          replyingAgentId: seeded.agentId,
+          reply: {
+            kind: "message",
+            body: "Reply that should be cancelled before outbound send",
+            structuredPayload: null,
+            replyingAgentId: seeded.agentId,
+          },
+        }),
+      },
+    });
+
+    await expect(runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_presend_stop_before",
+        messageId: "om_runtime_presend_stop_before",
+        chatId: "oc_runtime_presend_stop",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "please start a reply that will be stopped before send",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    )).resolves.toMatchObject({ status: "accepted" });
+
+    await waitUntil(async () => {
+      const [generation] = await db.select().from(chatGenerations);
+      expect(generation).toMatchObject({
+        status: "stopped",
+        terminalReason: "stopped",
+      });
+    });
+    await waitUntil(() => {
+      expect(sent).toEqual([{ chatId: "oc_runtime_presend_stop", text: "Stop requested." }]);
+    });
+    await waitUntil(async () => {
+      const messages = await db.select().from(chatMessages).orderBy(chatMessages.createdAt, chatMessages.id);
+      expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+        { role: "user", kind: "message", body: "please start a reply that will be stopped before send" },
+        { role: "system", kind: "system_event", body: "Feishu session stop requested." },
+      ]);
+    });
+  });
+
+  it("does not send a failure reply when a stopped Feishu runtime assistant throws after abort", async () => {
+    const seeded = await seedIntegration({
+      credentialValue: JSON.stringify({ appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" }),
+    });
+    const sent: Array<{ chatId: string; text: string }> = [];
+    let runningReplyStarted: (() => void) | null = null;
+    let stopReply: (() => void) | null = null;
+    let observedSignal: AbortSignal | null = null;
+    const runningReplyStartedPromise = new Promise<void>((resolve) => {
+      runningReplyStarted = resolve;
+    });
+    const stopReplyPromise = new Promise<void>((resolve) => {
+      stopReply = resolve;
+    });
+    const sender: FeishuOutboundSender = {
+      sendText: async (input) => {
+        sent.push({ chatId: input.chatId, text: input.text });
+        return { messageId: `om_abort_throw_sent_${sent.length}` };
+      },
+    };
+    const runtime = feishuIntegrationRuntimeService(db, {
+      sender,
+      assistant: {
+        streamChatAssistantReply: async (input) => {
+          observedSignal = input.abortSignal ?? null;
+          input.abortSignal?.addEventListener("abort", () => {
+            stopReply?.();
+          }, { once: true });
+          runningReplyStarted?.();
+          await stopReplyPromise;
+          throw new Error("assistant noticed the abort");
+        },
+      },
+    });
+
+    const integration = {
+      id: seeded.integrationId,
+      orgId: seeded.orgId,
+      agentId: seeded.agentId,
+      providerRegion: "feishu_cn" as const,
+      appCredentialSecretId: seeded.secretId,
+      externalAppId: "cli_a_feishu_app",
+      externalBotOpenId: "ou_bot",
+    };
+    const credential = { appId: "cli_a_feishu_app", appSecret: "feishu-app-secret" };
+    const acceptedPromise = runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_abort_throw_before",
+        messageId: "om_runtime_abort_throw_before",
+        chatId: "oc_runtime_abort_throw",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "please start a reply that will throw after stop",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    await runningReplyStartedPromise;
+
+    const stopResult = await runtime.handleEvent(
+      integration,
+      credential,
+      {
+        appId: "cli_a_feishu_app",
+        botOpenId: "ou_bot",
+        eventId: "event_runtime_abort_throw_stop",
+        messageId: "om_runtime_abort_throw_stop",
+        chatId: "oc_runtime_abort_throw",
+        chatType: "p2p",
+        senderOpenId: "ou_sender",
+        senderUnionId: "on_sender",
+        body: "/stop",
+        commandBody: "/stop",
+        addressedToBot: true,
+        messageType: "text",
+      },
+    );
+    await expect(acceptedPromise).resolves.toMatchObject({ status: "accepted" });
+
+    expect(stopResult.status).toBe("quick_command");
+    expect(observedSignal?.aborted).toBe(true);
+    expect(sent).toEqual([{ chatId: "oc_runtime_abort_throw", text: "Stop requested." }]);
+    const messages = await db.select().from(chatMessages).orderBy(chatMessages.createdAt, chatMessages.id);
+    expect(messages.map((message) => ({ role: message.role, kind: message.kind, body: message.body }))).toEqual([
+      { role: "user", kind: "message", body: "please start a reply that will throw after stop" },
+      { role: "system", kind: "system_event", body: "Feishu session stop requested." },
+    ]);
+    const [generation] = await db.select().from(chatGenerations);
+    expect(generation).toMatchObject({
+      status: "stopped",
+      terminalReason: "stopped",
+    });
+    await expect(db.select().from(agentIntegrationOutboundMessages)).resolves.toHaveLength(1);
   });
 
   it("maps SDK normalized channel messages into Rudder Feishu inbound payloads", async () => {
@@ -872,10 +1831,18 @@ describe("Feishu inbound dispatcher DB deps", () => {
       credentialValue: JSON.stringify({ appSecret: "feishu-app-secret" }),
     });
     const sent: Array<{ chatId: string; text: string }> = [];
+    const reactions: Array<{ action: "add" | "remove"; messageId: string; emojiType?: string; reactionId?: string }> = [];
     const sender: FeishuOutboundSender = {
       sendText: async (input) => {
         sent.push({ chatId: input.chatId, text: input.text });
         return { messageId: "om_agent_reply" };
+      },
+      addReaction: async (input) => {
+        reactions.push({ action: "add", messageId: input.messageId, emojiType: input.emojiType });
+        return { reactionId: "reaction_working" };
+      },
+      removeReaction: async (input) => {
+        reactions.push({ action: "remove", messageId: input.messageId, reactionId: input.reactionId });
       },
     };
     const runtime = feishuIntegrationRuntimeService(db, {
@@ -923,7 +1890,13 @@ describe("Feishu inbound dispatcher DB deps", () => {
     );
 
     expect(result.status).toBe("accepted");
-    expect(sent).toEqual([{ chatId: "oc_chat", text: "Agent accepted this request." }]);
+    await waitUntil(() => {
+      expect(reactions).toEqual([
+        { action: "add", messageId: "om_accepted_reply", emojiType: "OnIt" },
+        { action: "remove", messageId: "om_accepted_reply", reactionId: "reaction_working" },
+      ]);
+      expect(sent).toEqual([{ chatId: "oc_chat", text: "Agent accepted this request." }]);
+    });
     const messages = await db.select().from(chatMessages);
     expect(messages.map((message) => message.role)).toEqual(["user", "assistant"]);
     const outbounds = await db.select().from(agentIntegrationOutboundMessages);
@@ -954,5 +1927,53 @@ describe("Feishu inbound dispatcher DB deps", () => {
     const audits = await db.select().from(agentIntegrationInboundAudit);
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ dropReason: "duplicate", bodyPersisted: false });
+  });
+
+  it("sends Feishu reaction requests with the documented OnIt emoji type", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { reaction_id: "reaction_working" },
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      const sender = createFeishuRestOutboundSender();
+      const reaction = await sender.addReaction?.({
+        region: "feishu_cn",
+        appId: "cli_app",
+        tenantAccessToken: "tenant-token",
+        messageId: "om message/1",
+        emojiType: "OnIt",
+      });
+      await sender.removeReaction?.({
+        region: "feishu_cn",
+        appId: "cli_app",
+        tenantAccessToken: "tenant-token",
+        messageId: "om message/1",
+        reactionId: reaction?.reactionId ?? "reaction_working",
+      });
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+    }
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.url).toBe("https://open.feishu.cn/open-apis/im/v1/messages/om%20message%2F1/reactions");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers).toEqual(expect.objectContaining({
+      Authorization: "Bearer tenant-token",
+      "Content-Type": "application/json",
+    }));
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+      reaction_type: { emoji_type: "OnIt" },
+    });
+    expect(calls[1]?.url).toBe("https://open.feishu.cn/open-apis/im/v1/messages/om%20message%2F1/reactions/reaction_working");
+    expect(calls[1]?.init.method).toBe("DELETE");
   });
 });

@@ -20,13 +20,11 @@ const smokeMode = smokeModeArg?.slice("--mode=".length) ?? process.env.RUDDER_DE
 const smokeScenario = smokeScenarioArg?.slice("--scenario=".length) ?? process.env.RUDDER_DESKTOP_SMOKE_SCENARIO ?? null;
 const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "rudder-desktop-smoke-"));
 const REQUIRED_BUNDLED_SKILLS = [
-  "conversation-to-skill",
   "para-memory-files",
   "rudder",
   "rudder-create-agent",
   "rudder-create-plugin",
   "skill-creator",
-  "skill-optimizer",
 ];
 console.log(`[desktop-smoke] temp root: ${tmpRoot}`);
 
@@ -381,6 +379,19 @@ async function closeDesktop(electronApp) {
   await electronApp.close();
 }
 
+async function dismissReleaseNotesDialogIfVisible(page) {
+  const dialog = page.getByRole("dialog", { name: /What's new in Rudder/i });
+  try {
+    await dialog.waitFor({ state: "visible", timeout: 3_000 });
+  } catch {
+    return;
+  }
+
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await dialog.waitFor({ state: "detached", timeout: 10_000 });
+  console.log("[desktop-smoke] dismissed release notes dialog");
+}
+
 async function verifyNativeApplicationMenu(electronApp, page, companyId, issuePrefix) {
   const platform = await electronApp.evaluate(() => process.platform);
   if (platform !== "darwin") {
@@ -443,8 +454,12 @@ async function verifyNativeApplicationMenu(electronApp, page, companyId, issuePr
   await modal.getByRole("heading", { name: "General" }).waitFor({ state: "visible", timeout: 15_000 });
   console.log("[desktop-smoke] native Settings menu item opened settings");
 
-  await page.keyboard.press("Escape");
-  await page.waitForURL(new RegExp(`/${issuePrefix}/dashboard$`), { timeout: 15_000 });
+  // Press Escape on the modal shell so the close handler receives the event
+  // regardless of where focus landed after the previous navigation. Closing
+  // returns to the stored background path when one exists, otherwise the
+  // organization home, which routes to messenger.
+  await modal.press("Escape");
+  await page.waitForURL(new RegExp(`/${issuePrefix}/(?:dashboard|messenger(?:/chat)?)$`), { timeout: 15_000 });
   await modal.waitFor({ state: "detached", timeout: 15_000 });
   return page;
 }
@@ -542,9 +557,11 @@ async function verifySettingsOverlayFlow(page, companyId, issuePrefix) {
 
   const modalBox = await modal.boundingBox();
   assert.ok(modalBox, "settings modal should still have a bounding box before closing");
-  await page.keyboard.press("Escape");
+  // Press Escape on the modal shell so the close handler receives the event
+  // regardless of where focus landed after the previous navigation.
+  await modal.press("Escape");
   console.log("[desktop-smoke] pressed Escape to close settings");
-  await page.waitForURL(new RegExp(`/${issuePrefix}/dashboard$`), { timeout: 15_000 });
+  await page.waitForURL(new RegExp(`/${issuePrefix}/(?:dashboard|messenger(?:/chat)?)$`), { timeout: 15_000 });
   await modal.waitFor({ state: "detached", timeout: 15_000 });
   console.log("[desktop-smoke] settings modal closed");
 }
@@ -649,6 +666,7 @@ async function verifyReloadRecovery(electronApp, page, companyId, issuePrefix) {
   });
   await page.waitForURL(new RegExp(`/${issuePrefix}/dashboard$`), { timeout: 30_000 });
   await page.waitForLoadState("networkidle");
+  await dismissReleaseNotesDialogIfVisible(page);
   await page.getByRole("button", { name: "System settings" }).waitFor({ state: "visible", timeout: 30_000 });
   await assertDesktopServiceWorkersDisabled(page);
   const openWindowCount = electronApp.windows().filter((candidate) => !candidate.isClosed()).length;
@@ -657,6 +675,7 @@ async function verifyReloadRecovery(electronApp, page, companyId, issuePrefix) {
 
   await page.waitForLoadState("networkidle");
   await page.waitForURL(new RegExp(`/${issuePrefix}/dashboard$`), { timeout: 30_000 });
+  await dismissReleaseNotesDialogIfVisible(page);
   await page.getByRole("button", { name: "System settings" }).waitFor({ state: "visible", timeout: 30_000 });
   await assertDesktopServiceWorkersDisabled(page);
   const navigationType = await page.evaluate(() => performance.getEntriesByType("navigation")[0]?.type ?? null);

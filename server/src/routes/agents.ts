@@ -21,11 +21,17 @@ import {
   agentSkillEnableSchema,
   agentSkillSyncSchema,
   connectAgentIntegrationSchema,
+  createCustomIntegrationSchema,
+  createCustomIntegrationToolCallSchema,
   deriveAgentUrlKey,
   isUuidLike,
   organizationSkillCreateSchema,
   resetAgentSessionSchema,
+  RUDDER_AGENT_V1_MCP_SERVER_NAME,
+  RUDDER_AGENT_V1_MCP_TOOL_NAMES,
   testAgentRuntimeEnvironmentSchema,
+  updateCustomIntegrationBindingSchema,
+  type AgentControlPlaneIntegrationSummary,
   type AgentIntegrationProviderRegion,
   type AgentIntegrationSetupSession,
   type AgentSkillAnalytics,
@@ -61,12 +67,14 @@ import {
   issueService,
   logActivity,
   organizationIntelligenceProfileService,
+  organizationIntelligenceRuntimeChainService,
   organizationSkillService,
   secretService,
   workspaceOperationService
 } from "../services/index.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { agentIntegrationService, summarizeAgentIntegration } from "../services/integrations/agent-integrations.js";
+import { customIntegrationService } from "../services/integrations/custom-integrations.js";
 import type { FeishuAppRegistrationResult } from "../services/integrations/feishu/app-registration.js";
 import { defaultFeishuAppRegistrationSessions } from "../services/integrations/feishu/app-registration.js";
 import {
@@ -149,6 +157,24 @@ function requestBaseUrl(req: Request) {
 
 function normalizeFeishuProviderRegion(value: unknown): AgentIntegrationProviderRegion {
   return value === "lark_global" ? "lark_global" : "feishu_cn";
+}
+
+function buildAgentControlPlaneIntegrations(): AgentControlPlaneIntegrationSummary[] {
+  return [
+    {
+      id: RUDDER_AGENT_V1_MCP_SERVER_NAME,
+      displayName: "Rudder MCP tools",
+      kind: "rudder_mcp",
+      status: "available",
+      scope: "runtime",
+      serverName: RUDDER_AGENT_V1_MCP_SERVER_NAME,
+      contract: "agent-v1",
+      toolCount: RUDDER_AGENT_V1_MCP_TOOL_NAMES.length,
+      tools: [...RUDDER_AGENT_V1_MCP_TOOL_NAMES],
+      authMode: "runtime_managed",
+      cliFallbackAvailable: true,
+    },
+  ];
 }
 
 const FEISHU_SUGGESTED_BOT_NAME_MAX_LENGTH = 32;
@@ -249,6 +275,7 @@ export function agentRoutes(db: Db, storage?: StorageService) {
   const assets = assetService(db);
   const access = accessService(db);
   const integrationsSvc = agentIntegrationService(db);
+  const customIntegrationsSvc = customIntegrationService(db);
   const feishuAppRegistrationSessions = defaultFeishuAppRegistrationSessions;
   const feishuUserBindings = feishuIntegrationUserBindingService(db);
   const approvalsSvc = approvalService(db);
@@ -259,9 +286,10 @@ export function agentRoutes(db: Db, storage?: StorageService) {
   const instructions = agentInstructionsService();
   const organizationSkills = organizationSkillService(db);
   const intelligenceProfiles = organizationIntelligenceProfileService(db);
+  const strictSecretsMode = process.env.RUDDER_SECRETS_STRICT_MODE === "true";
+  const intelligenceRuntimeChain = organizationIntelligenceRuntimeChainService(db, { strictSecretsMode });
   const workspaceOperations = workspaceOperationService(db);
   const instanceSettings = instanceSettingsService(db);
-  const strictSecretsMode = process.env.RUDDER_SECRETS_STRICT_MODE === "true";
   const avatarUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
@@ -541,7 +569,10 @@ export function agentRoutes(db: Db, storage?: StorageService) {
       chainOfCommand,
       access: accessState,
       instructionsLibraryPath,
-      ...(options?.restricted ? {} : { integrations }),
+      ...(options?.restricted ? {} : {
+        controlPlaneIntegrations: buildAgentControlPlaneIntegrations(),
+        integrations,
+      }),
     };
   }
 
@@ -647,6 +678,15 @@ export function agentRoutes(db: Db, storage?: StorageService) {
     const actorAgent = await svc.getById(req.actor.agentId);
     if (!actorAgent || actorAgent.orgId !== targetAgent.orgId) {
       throw forbidden("Agent key cannot access another organization");
+    }
+  }
+
+  async function assertCanAccessAgentCustomIntegrations(req: Request, targetAgent: { id: string; orgId: string }) {
+    assertCompanyAccess(req, targetAgent.orgId);
+    if (req.actor.type === "board") return;
+    if (!req.actor.agentId) throw forbidden("Agent authentication required");
+    if (req.actor.agentId !== targetAgent.id) {
+      throw forbidden("Agent keys can only access custom integrations for their own agent");
     }
   }
 
@@ -1689,6 +1729,87 @@ export function agentRoutes(db: Db, storage?: StorageService) {
     res.json(summarizeAgentIntegration(revoked));
   });
 
+  router.get("/agents/:id/custom-integrations", async (req, res) => {
+    const id = req.params.id as string;
+    const agent = await svc.getById(id);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    await assertCanAccessAgentCustomIntegrations(req, agent);
+    res.json(await customIntegrationsSvc.listForAgent(agent.orgId, agent.id));
+  });
+
+  router.post("/agents/:id/custom-integrations", validate(createCustomIntegrationSchema), async (req, res) => {
+    const id = req.params.id as string;
+    const agent = await svc.getById(id);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    await assertCanAccessAgentCustomIntegrations(req, agent);
+    const actor = getActorInfo(req);
+    const created = await customIntegrationsSvc.createForAgent(agent.orgId, agent.id, req.body, {
+      userId: actor.actorType === "user" ? actor.actorId : null,
+      agentId: actor.actorType === "agent" ? actor.actorId : null,
+    });
+    res.status(201).json(created);
+  });
+
+  router.patch(
+    "/agents/:id/custom-integrations/:integrationId/binding",
+    validate(updateCustomIntegrationBindingSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const integrationId = req.params.integrationId as string;
+      const agent = await svc.getById(id);
+      if (!agent) {
+        res.status(404).json({ error: "Agent not found" });
+        return;
+      }
+      await assertCanAccessAgentCustomIntegrations(req, agent);
+      res.json(await customIntegrationsSvc.updateBindingForAgent(agent.orgId, agent.id, integrationId, req.body));
+    },
+  );
+
+  router.delete("/agents/:id/custom-integrations/:integrationId", async (req, res) => {
+    const id = req.params.id as string;
+    const integrationId = req.params.integrationId as string;
+    const agent = await svc.getById(id);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    await assertCanAccessAgentCustomIntegrations(req, agent);
+    const actor = getActorInfo(req);
+    const revoked = await customIntegrationsSvc.revokeForAgent(agent.orgId, agent.id, integrationId, {
+      userId: actor.actorType === "user" ? actor.actorId : null,
+      agentId: actor.actorType === "agent" ? actor.actorId : null,
+    });
+    if (!revoked) {
+      res.status(404).json({ error: "Custom integration not found" });
+      return;
+    }
+    res.json(revoked);
+  });
+
+  router.post(
+    "/agents/:id/custom-integrations/:integrationId/tool-calls",
+    validate(createCustomIntegrationToolCallSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const agent = await svc.getById(id);
+      if (!agent) {
+        res.status(404).json({ error: "Agent not found" });
+        return;
+      }
+      await assertCanAccessAgentCustomIntegrations(req, agent);
+      const integrationId = req.params.integrationId as string;
+      const call = await customIntegrationsSvc.recordToolCall(agent.orgId, agent.id, integrationId, req.body);
+      res.status(202).json(call);
+    },
+  );
+
   router.get("/agents/:id/config-revisions", async (req, res) => {
     const id = req.params.id as string;
     const agent = await svc.getById(id);
@@ -1830,6 +1951,7 @@ export function agentRoutes(db: Db, storage?: StorageService) {
     instructions,
     organizationSkills,
     intelligenceProfiles,
+    intelligenceRuntimeChain,
     workspaceOperations,
     instanceSettings,
     avatarUpload,

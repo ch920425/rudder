@@ -17,7 +17,7 @@ import {
   installPersistentCli,
   resolvePersistentCliInstallSpec,
 } from "../install.js";
-import { ensureRuntimeInstalled, resolveRuntimePackageSpec, RuntimeInstallError } from "../runtime/install.js";
+import { ensureRuntimeInstalled, resolveRuntimePackageSpec, RuntimeInstallError, type RuntimeInstallResult } from "../runtime/install.js";
 import { createByteProgress, formatBytes, type ByteProgressReporter } from "../utils/progress.js";
 import { resolveCliVersion } from "../version.js";
 
@@ -64,6 +64,7 @@ export type ChecksummedDesktopAssetCandidate = DesktopAssetCandidate & {
 interface StartCommandOptions {
   cli?: boolean;
   desktop?: boolean;
+  serverOnly?: boolean;
   runtime?: boolean;
   version?: string;
   targetVersion?: string;
@@ -345,6 +346,13 @@ export function resolveDesktopReleaseTag(version: string): string {
 
 export function isExactRuntimePackageSpec(version: string, packageSpec: string): boolean {
   return version !== "latest" && packageSpec === resolveRuntimePackageSpec(version);
+}
+
+export function runtimeSupportsDesktopShellAssets(
+  version: string,
+  runtime: Pick<RuntimeInstallResult, "packageSpec" | "postgresPayloadBinDir">,
+): boolean {
+  return isExactRuntimePackageSpec(version, runtime.packageSpec);
 }
 
 export function resolveDesktopAssetTarget(
@@ -1675,7 +1683,8 @@ async function runStartPhase<T>(
 
 export async function startCommand(opts: StartCommandOptions): Promise<void> {
   const installCli = opts.cli !== false;
-  const installDesktop = opts.desktop !== false;
+  const serverOnly = opts.serverOnly === true;
+  const installDesktop = !serverOnly && opts.desktop !== false;
   const installRuntime = opts.runtime !== false;
   const repo = opts.repo?.trim() || DEFAULT_DESKTOP_RELEASE_REPO;
   const version = opts.targetVersion?.trim() || opts.version?.trim() || resolveCurrentCliVersion();
@@ -1690,10 +1699,10 @@ export async function startCommand(opts: StartCommandOptions): Promise<void> {
   }
 
   if (!installCli && !installDesktop && !installRuntime) {
-    throw new Error("Nothing to start. Remove --no-cli, --no-runtime, or --no-desktop.");
+    throw new Error("Nothing to start. Remove --no-cli, --no-runtime, --no-desktop, or --server-only.");
   }
 
-  p.intro(pc.bgCyan(pc.black(" rudder start ")));
+  p.intro(pc.bgCyan(pc.black(serverOnly ? " rudder start --server-only " : " rudder start ")));
 
   if (opts.versionCheck !== false) {
     const updateNotice = await getCliUpdateNotice(version);
@@ -1708,13 +1717,16 @@ export async function startCommand(opts: StartCommandOptions): Promise<void> {
       const spinner = p.spinner();
       spinner.start("Installing or reusing Rudder runtime...");
       try {
-        const runtime = await ensureRuntimeInstalled({ version });
-        runtimeSupportsShellAssets = isExactRuntimePackageSpec(version, runtime.packageSpec);
+        const runtime = await ensureRuntimeInstalled({ version, preparePostgresPayload: true });
+        runtimeSupportsShellAssets = runtimeSupportsDesktopShellAssets(version, runtime);
         spinner.stop(
           runtime.status === "hit"
             ? `Rudder runtime cache hit at ${pc.cyan(runtime.cacheDir)}.`
             : `Rudder runtime installed at ${pc.cyan(runtime.cacheDir)}.`,
         );
+        if (!runtime.postgresPayloadBinDir && installDesktop) {
+          p.log.warn("Rudder runtime cache has no PostgreSQL 18.4 payload; the full portable Desktop asset will be used.");
+        }
         if (!runtimeSupportsShellAssets && installDesktop) {
           p.log.warn("Rudder runtime did not resolve to the exact Desktop version; the full portable Desktop asset will be used.");
         }
@@ -1951,6 +1963,9 @@ export async function startCommand(opts: StartCommandOptions): Promise<void> {
         );
       }
     });
+  } else if (serverOnly) {
+    p.log.step("Server-only install");
+    p.log.message("Desktop app installation was skipped. Start the server with `rudder run` and open the printed local URL in a browser.");
   }
 
   p.outro(pc.green("Rudder start complete."));

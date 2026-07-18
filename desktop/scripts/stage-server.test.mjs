@@ -6,11 +6,12 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
@@ -18,6 +19,27 @@ const tempRoots = [];
 
 function writeJson(filePath, value) {
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function writeFakePostgresBinDir(binDir) {
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(join(binDir, "..", "lib"), { recursive: true });
+  mkdirSync(join(binDir, "..", "share", "postgresql"), { recursive: true });
+  writeFileSync(join(binDir, "..", "lib", "libzstd.1.dylib"), "runtime library\n");
+  writeFileSync(join(binDir, "..", "share", "postgresql", "postgres.bki"), "postgres template\n");
+  writeFileSync(join(binDir, "..", "share", "postgresql", "postgres.description"), "postgres description\n");
+  for (const binary of ["initdb", "pg_ctl"]) {
+    const binaryPath = join(binDir, process.platform === "win32" ? `${binary}.exe` : binary);
+    writeFileSync(binaryPath, "");
+    chmodSync(binaryPath, 0o755);
+  }
+  const postgresPath = join(binDir, process.platform === "win32" ? "postgres.exe" : "postgres");
+  if (process.platform === "win32") {
+    writeFileSync(postgresPath, "@echo off\r\necho PostgreSQL 18.4\r\n");
+  } else {
+    writeFileSync(postgresPath, "#!/bin/sh\necho 'PostgreSQL 18.4'\n");
+  }
+  chmodSync(postgresPath, 0o755);
 }
 
 function createStageServerRepo() {
@@ -28,6 +50,15 @@ function createStageServerRepo() {
   mkdirSync(join(repo, "packages", "shared"), { recursive: true });
   mkdirSync(join(repo, "server"), { recursive: true });
   cpSync(join(scriptsDir, "stage-server.mjs"), join(repo, "desktop", "scripts", "stage-server.mjs"));
+  writeFileSync(join(repo, "desktop", "scripts", "prepare-postgres-runtime.mjs"), [
+    "const configuredBinDir = process.env.RUDDER_FAKE_PREPARED_POSTGRES_BIN_DIR;",
+    "if (!configuredBinDir) {",
+    "  console.error('missing RUDDER_FAKE_PREPARED_POSTGRES_BIN_DIR');",
+    "  process.exit(1);",
+    "}",
+    "console.log(configuredBinDir);",
+    "",
+  ].join("\n"));
 
   const sharedManifestPath = join(repo, "packages", "shared", "package.json");
   const sharedManifest = {
@@ -72,12 +103,20 @@ function createStageServerRepo() {
 
   const binDir = join(repo, "bin");
   mkdirSync(binDir, { recursive: true });
-  const pnpmPath = join(binDir, process.platform === "win32" ? "pnpm.cmd" : "pnpm");
-  writeFileSync(pnpmPath, [
+  const pnpmFixturePath = join(binDir, "pnpm-fixture.cjs");
+  writeFileSync(pnpmFixturePath, [
     "#!/usr/bin/env node",
     "const fs = require('node:fs');",
     "const path = require('node:path');",
     "const repo = process.cwd();",
+    "if (process.argv.includes('--legacy')) {",
+    "  console.error('pnpm deploy --legacy is no longer supported');",
+    "  process.exit(42);",
+    "}",
+    "if (process.env.PNPM_CONFIG_FORCE_LEGACY_DEPLOY !== 'true') {",
+    "  console.error('pnpm deploy requires force-legacy-deploy config for non-injected workspace packages');",
+    "  process.exit(43);",
+    "}",
     "const target = process.argv.at(-1);",
     "const publishedShared = {",
     "  name: '@rudderhq/shared',",
@@ -97,9 +136,16 @@ function createStageServerRepo() {
     "fs.linkSync(path.join(repo, 'packages/shared/package.json'), path.join(sharedStore, 'package.json'));",
     "const sharedTarget = path.join(target, 'node_modules/@rudderhq');",
     "fs.mkdirSync(sharedTarget, { recursive: true });",
-    "fs.symlinkSync('../.pnpm/@rudderhq+shared@file+packages+shared/node_modules/@rudderhq/shared', path.join(sharedTarget, 'shared'));",
+    "fs.cpSync(sharedStore, path.join(sharedTarget, 'shared'), { recursive: true });",
     "",
   ].join("\n"));
+
+  const pnpmPath = join(binDir, process.platform === "win32" ? "pnpm.cmd" : "pnpm");
+  if (process.platform === "win32") {
+    writeFileSync(pnpmPath, `@echo off\r\nnode "%~dp0\\pnpm-fixture.cjs" %*\r\n`);
+  } else {
+    writeFileSync(pnpmPath, `#!/bin/sh\nexec node "$(dirname "$0")/pnpm-fixture.cjs" "$@"\n`);
+  }
   chmodSync(pnpmPath, 0o755);
 
   return { repo, binDir, sharedManifestPath };
@@ -112,6 +158,187 @@ afterEach(() => {
 });
 
 describe("desktop stage-server", () => {
+  it.skipIf(process.platform === "win32")("caches prepared PostgreSQL runtime from a sibling work directory", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rudder-prepare-postgres-test-"));
+    tempRoots.push(root);
+
+    const sourceRoot = join(root, "source");
+    const pgBinDir = join(sourceRoot, "pgsql", "bin");
+    writeFakePostgresBinDir(pgBinDir);
+    const versionedLibPath = join(sourceRoot, "pgsql", "lib", "libzstd.1.5.7.dylib");
+    writeFileSync(versionedLibPath, "runtime library via symlink\n");
+    rmSync(join(sourceRoot, "pgsql", "lib", "libzstd.1.dylib"), { force: true });
+    symlinkSync(versionedLibPath, join(sourceRoot, "pgsql", "lib", "libzstd.1.dylib"));
+    mkdirSync(join(sourceRoot, "pgsql", "pgAdmin 4.app", "Contents", "Frameworks"), { recursive: true });
+    symlinkSync(
+      join(sourceRoot, "pgsql", "missing-private-headers"),
+      join(sourceRoot, "pgsql", "pgAdmin 4.app", "Contents", "Frameworks", "PrivateHeaders"),
+    );
+    const archivePath = join(root, "postgres-runtime.tar");
+    const tarResult = spawnSync("tar", ["-cf", archivePath, "-C", sourceRoot, "pgsql"], {
+      encoding: "utf8",
+    });
+    expect(tarResult.status, `${tarResult.stdout}\n${tarResult.stderr}`).toBe(0);
+
+    const cacheDir = join(root, "cache");
+    const result = spawnSync("node", [join(scriptsDir, "prepare-postgres-runtime.mjs")], {
+      env: {
+        ...process.env,
+        RUDDER_POSTGRES_RUNTIME_ARCHIVE_URL: pathToFileURL(archivePath).href,
+        RUDDER_POSTGRES_RUNTIME_CACHE_DIR: cacheDir,
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const preparedBinDir = result.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
+    expect(readFileSync(join(preparedBinDir, process.platform === "win32" ? "postgres.exe" : "postgres"), "utf8")).toContain("PostgreSQL 18.4");
+    expect(readFileSync(join(preparedBinDir, "..", "lib", "libzstd.1.dylib"), "utf8")).toBe("runtime library via symlink\n");
+    expect(readFileSync(join(preparedBinDir, "..", "share", "postgresql", "postgres.bki"), "utf8")).toBe("postgres template\n");
+    expect(readFileSync(join(preparedBinDir, "..", "share", "postgresql", "postgres.description"), "utf8")).toBe("postgres description\n");
+    expect(() => readFileSync(join(preparedBinDir, "..", "pgAdmin 4.app"))).toThrow();
+  });
+
+  it("does not bundle PostgreSQL runtime by default", () => {
+    const { repo, binDir } = createStageServerRepo();
+    const pgBinDir = join(repo, "prepared-pg", "bin");
+    writeFakePostgresBinDir(pgBinDir);
+
+    const result = spawnSync("node", ["desktop/scripts/stage-server.mjs"], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH}`,
+        RUDDER_POSTGRES_BIN_DIR: "",
+        RUDDER_FAKE_PREPARED_POSTGRES_BIN_DIR: pgBinDir,
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(readFileSync(join(repo, "desktop/.packaged/server-package/package.json"), "utf8")).toContain(
+      '"default": "./dist/index.js"',
+    );
+    expect(() => readFileSync(join(repo, "desktop/.packaged/postgres-18.4"))).toThrow();
+  });
+
+  it("optionally prepares PostgreSQL 18.4 payload when bundling is explicitly enabled", () => {
+    const { repo, binDir } = createStageServerRepo();
+    const pgBinDir = join(repo, "prepared-pg", "bin");
+    writeFakePostgresBinDir(pgBinDir);
+
+    const result = spawnSync("node", ["desktop/scripts/stage-server.mjs"], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH}`,
+        RUDDER_POSTGRES_BIN_DIR: "",
+        RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME: "1",
+        RUDDER_FAKE_PREPARED_POSTGRES_BIN_DIR: pgBinDir,
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(readFileSync(join(
+      repo,
+      "desktop/.packaged/postgres-18.4",
+      `${process.platform}-${process.arch}`,
+      "bin",
+      process.platform === "win32" ? "postgres.exe" : "postgres",
+    ), "utf8")).toContain("PostgreSQL 18.4");
+    expect(readFileSync(join(
+      repo,
+      "desktop/.packaged/postgres-18.4",
+      `${process.platform}-${process.arch}`,
+      "lib",
+      "libzstd.1.dylib",
+    ), "utf8")).toBe("runtime library\n");
+    expect(readFileSync(join(
+      repo,
+      "desktop/.packaged/postgres-18.4",
+      `${process.platform}-${process.arch}`,
+      "share",
+      "postgresql",
+      "postgres.bki",
+    ), "utf8")).toBe("postgres template\n");
+    expect(readFileSync(join(
+      repo,
+      "desktop/.packaged/postgres-18.4",
+      `${process.platform}-${process.arch}`,
+      "share",
+      "postgresql",
+      "postgres.description",
+    ), "utf8")).toBe("postgres description\n");
+  });
+
+  it("fails PostgreSQL bundling when automatic preparation is disabled and no payload is configured", () => {
+    const { repo, binDir } = createStageServerRepo();
+
+    const result = spawnSync("node", ["desktop/scripts/stage-server.mjs"], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH}`,
+        RUDDER_POSTGRES_BIN_DIR: "",
+        RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME: "1",
+        RUDDER_SKIP_POSTGRES_RUNTIME_AUTO_PREPARE: "1",
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME=1 requires RUDDER_POSTGRES_BIN_DIR");
+  });
+
+  it("fails production staging when the PostgreSQL payload is incomplete", () => {
+    const { repo, binDir } = createStageServerRepo();
+    const pgBinDir = join(repo, "fake-pg", "bin");
+    mkdirSync(pgBinDir, { recursive: true });
+    writeFileSync(join(pgBinDir, process.platform === "win32" ? "postgres.exe" : "postgres"), "");
+
+    const result = spawnSync("node", ["desktop/scripts/stage-server.mjs"], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH}`,
+        RUDDER_POSTGRES_BIN_DIR: pgBinDir,
+        RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME: "1",
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("must include PostgreSQL 18.4");
+    expect(result.stderr).toContain("initdb");
+    expect(result.stderr).toContain("pg_ctl");
+    expect(result.stderr).toContain("postgres.bki");
+  });
+
+  it("fails production staging when the PostgreSQL initdb template is missing", () => {
+    const { repo, binDir } = createStageServerRepo();
+    const pgBinDir = join(repo, "fake-pg", "bin");
+    writeFakePostgresBinDir(pgBinDir);
+    rmSync(join(pgBinDir, "..", "share"), { recursive: true, force: true });
+
+    const result = spawnSync("node", ["desktop/scripts/stage-server.mjs"], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH}`,
+        RUDDER_POSTGRES_BIN_DIR: pgBinDir,
+        RUDDER_ALLOW_LEGACY_EMBEDDED_POSTGRES: "",
+        RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME: "1",
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("must include PostgreSQL 18.4");
+    expect(result.stderr).toContain("initdb template files");
+    expect(result.stderr).toContain("postgres.bki");
+  }, 15_000);
+
   it("restores source package manifests after pnpm deploy rewrites them", () => {
     const { repo, binDir, sharedManifestPath } = createStageServerRepo();
     const before = readFileSync(sharedManifestPath, "utf8");
@@ -120,7 +347,8 @@ describe("desktop stage-server", () => {
       cwd: repo,
       env: {
         ...process.env,
-        PATH: `${binDir}:${process.env.PATH}`,
+        PATH: `${binDir}${delimiter}${process.env.PATH}`,
+        RUDDER_SKIP_POSTGRES_RUNTIME_AUTO_PREPARE: "1",
       },
       encoding: "utf8",
     });

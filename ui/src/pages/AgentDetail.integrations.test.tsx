@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 
-import type { AgentDetail, AgentIntegrationSummary } from "@rudderhq/shared";
+import {
+  RUDDER_AGENT_V1_MCP_SERVER_NAME,
+  RUDDER_AGENT_V1_MCP_TOOL_NAMES,
+  type AgentControlPlaneIntegrationSummary,
+  type AgentDetail,
+  type AgentIntegrationSummary,
+  type CustomIntegrationSummary,
+} from "@rudderhq/shared";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -12,15 +19,18 @@ import { AgentIntegrationsTab, getFeishuIntegrationState } from "./AgentDetail.i
 const mockWindowOpen = vi.fn();
 
 const mockInvalidateQueries = vi.hoisted(() => vi.fn());
+const mockCustomIntegrationsData = vi.hoisted(() => ({
+  rows: [] as CustomIntegrationSummary[],
+}));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: ({ initialData }: { initialData?: unknown }) => ({
-    data: initialData,
+  useQuery: ({ initialData, queryKey }: { initialData?: unknown; queryKey?: readonly unknown[] }) => ({
+    data: queryKey?.includes("custom-integrations") ? mockCustomIntegrationsData.rows : initialData,
     isLoading: false,
   }),
-  useMutation: (options: { mutationFn?: () => Promise<unknown>; onSuccess?: (result: unknown) => void | Promise<void> }) => ({
-    mutate: vi.fn(async () => {
-      const result = await options.mutationFn?.();
+  useMutation: (options: { mutationFn?: (arg?: unknown) => Promise<unknown>; onSuccess?: (result: unknown) => void | Promise<void> }) => ({
+    mutate: vi.fn(async (arg?: unknown) => {
+      const result = await options.mutationFn?.(arg);
       await options.onSuccess?.(result);
     }),
     isPending: false,
@@ -69,6 +79,9 @@ vi.mock("../api/agents", () => ({
     }),
     listIntegrations: vi.fn(),
     revokeIntegration: vi.fn(),
+    listCustomIntegrations: vi.fn(),
+    createCustomIntegration: vi.fn(),
+    revokeCustomIntegration: vi.fn(),
   },
 }));
 
@@ -87,6 +100,7 @@ afterEach(() => {
   cleanupFn?.();
   cleanupFn = null;
   document.body.innerHTML = "";
+  mockCustomIntegrationsData.rows = [];
   vi.clearAllMocks();
   vi.useRealTimers();
 });
@@ -134,7 +148,25 @@ function agent(overrides: Partial<AgentDetail> = {}): AgentDetail {
     chainOfCommand: [],
     access: { membership: null, grants: [], canAssignTasks: false, taskAssignSource: "none" },
     instructionsLibraryPath: null,
+    controlPlaneIntegrations: [controlPlaneIntegration()],
     integrations: [],
+    ...overrides,
+  };
+}
+
+function controlPlaneIntegration(overrides: Partial<AgentControlPlaneIntegrationSummary> = {}): AgentControlPlaneIntegrationSummary {
+  return {
+    id: RUDDER_AGENT_V1_MCP_SERVER_NAME,
+    displayName: "Rudder MCP tools",
+    kind: "rudder_mcp",
+    status: "available",
+    scope: "runtime",
+    serverName: RUDDER_AGENT_V1_MCP_SERVER_NAME,
+    contract: "agent-v1",
+    toolCount: RUDDER_AGENT_V1_MCP_TOOL_NAMES.length,
+    tools: [...RUDDER_AGENT_V1_MCP_TOOL_NAMES],
+    authMode: "runtime_managed",
+    cliFallbackAvailable: true,
     ...overrides,
   };
 }
@@ -162,27 +194,172 @@ function integration(overrides: Partial<AgentIntegrationSummary> = {}): AgentInt
   };
 }
 
+function customIntegration(overrides: Partial<CustomIntegrationSummary> = {}): CustomIntegrationSummary {
+  return {
+    id: "custom-integration-1",
+    orgId: "org-1",
+    ownerAgentId: "agent-1",
+    scope: "agent",
+    kind: "mcp_server",
+    slug: "linear-mcp",
+    displayName: "Linear MCP",
+    description: null,
+    status: "active",
+    config: {},
+    hasCredentialSecret: true,
+    binding: {
+      id: "binding-1",
+      orgId: "org-1",
+      agentId: "agent-1",
+      integrationId: "custom-integration-1",
+      status: "active",
+      enabledToolIds: ["tool-1"],
+      createdAt: new Date("2026-06-18T01:00:00.000Z"),
+      updatedAt: new Date("2026-06-18T01:00:00.000Z"),
+      revokedAt: null,
+    },
+    tools: [
+      {
+        id: "tool-1",
+        orgId: "org-1",
+        integrationId: "custom-integration-1",
+        externalToolName: "search_issues",
+        rudderToolName: "custom.linear-mcp.search_issues",
+        description: "Search issues",
+        inputSchema: {},
+        config: {},
+        status: "active",
+        enabled: true,
+        createdAt: new Date("2026-06-18T01:00:00.000Z"),
+        updatedAt: new Date("2026-06-18T01:00:00.000Z"),
+      },
+    ],
+    createdAt: new Date("2026-06-18T01:00:00.000Z"),
+    updatedAt: new Date("2026-06-18T01:00:00.000Z"),
+    revokedAt: null,
+    ...overrides,
+  };
+}
+
 describe("AgentIntegrationsTab", () => {
   it("renders a stable Feishu row when the agent has no integration", () => {
     const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
 
-    expect(container.textContent).toContain("Integrations");
+    expect(container.textContent).not.toContain("Connect the external tools this agent can use during work loops.");
+    expect(container.textContent).toContain("Discover");
+    expect(container.textContent).toContain("Manage");
+    expect(container.textContent).not.toContain("Built-in");
+    expect(container.textContent).not.toContain("Rudder MCP tools");
+    expect(container.textContent).not.toContain("rudder-control-plane");
+    expect(container.textContent).not.toContain("runtime-managed auth");
+    expect(container.textContent).toContain("Custom API");
+    expect(container.textContent).toContain("MCP Server");
     expect(container.textContent).toContain("Feishu / Lark");
     expect(container.textContent).toContain("Not configured");
-    expect(container.textContent).toContain("Connect");
-    expect(container.textContent).toContain("Create a Feishu bot named Wesley - Rudder");
-    expect(container.textContent).toContain("opens Feishu with the bot name prefilled");
-    expect(container.textContent).toContain("Feishu CN");
-    expect(container.textContent).toContain("Lark Global");
+    expect(container.textContent).toContain("Set up");
+    expect(container.textContent?.match(/Coming soon/g)?.length).toBe(6);
+    expect(container.textContent).not.toContain("0 of 10 connected");
+    expect(container.textContent).not.toContain("Create a Feishu bot named Wesley - Rudder");
+  });
+
+  it("renders built-in Rudder MCP tools in manage view without custom integration actions", () => {
+    const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
+    const manageButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === "Manage");
+
+    act(() => {
+      manageButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(container.textContent).toContain("Rudder MCP tools");
+    expect(container.textContent).toContain("rudder-control-plane");
+    expect(container.textContent).toContain(`${RUDDER_AGENT_V1_MCP_TOOL_NAMES.length} exposed`);
+    expect(container.textContent).toContain("Runtime managed");
+    expect(container.textContent).toContain("No user credential");
+    expect(container.textContent).toContain("rudder_agent_me");
+    expect(container.textContent).toContain("rudder_issue_checkout");
+    expect(container.textContent).not.toContain("No connected integrations");
+    expect(container.textContent).not.toContain("Credential stored");
+    expect(container.querySelector('img[src="/rudder-logo.png"]')).toBeTruthy();
+  });
+
+  it("uses the larger integration action radius on catalog buttons", () => {
+    const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
+    const githubButton = [...container.querySelectorAll("button")]
+      .find((button) => button.getAttribute("aria-label") === "GitHub coming soon");
+
+    expect(githubButton?.className).toContain("rounded-[var(--radius-md)]");
+  });
+
+  it("opens Feishu setup in a modal from the unified card", () => {
+    const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
+    const setupButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Set up"));
+
+    act(() => {
+      setupButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    expect(dialog?.textContent).toContain("Connect Feishu / Lark");
+    expect(dialog?.textContent).toContain("Create a Feishu bot named Wesley - Rudder");
+    expect(dialog?.textContent).toContain("opens Feishu with the bot name prefilled");
+    expect(dialog?.textContent).toContain("Quick Commands");
+    expect(dialog?.textContent).toContain("requests Feishu bot menu and Slash Command permissions");
+    expect(dialog?.textContent).toContain("handles /new and /stop messages from");
+    expect(dialog?.textContent).toContain("Automatic creation of the Feishu Quick Command menu is not enabled");
+    expect(dialog?.textContent).toContain("Feishu CN");
+    expect(dialog?.textContent).toContain("Lark Global");
+  });
+
+  it("renders planned agent tool integrations as disabled coming soon actions", () => {
+    const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
+
+    for (const name of [
+      "Gmail",
+      "Google Calendar",
+      "Google Drive",
+      "Notion",
+      "GitHub",
+      "Linear",
+    ]) {
+      expect(container.textContent).toContain(name);
+    }
+    expect(container.textContent).toContain("Read, search, draft, and send email from agent work.");
+    expect(container.textContent).toContain("View and edit calendar events for scheduling work.");
+    expect(container.textContent).toContain("Browse Drive files and attach workspace context.");
+    expect(container.textContent).toContain("Search pages, databases, and operating notes.");
+    expect(container.textContent).toContain("Clone and inspect repositories during agent runs.");
+    expect(container.textContent).toContain("Link delivery issues and sync engineering work state.");
+    expect(container.textContent).not.toContain("Feishu Workspace");
+    expect(container.textContent?.match(/Coming soon/g)?.length).toBe(6);
+
+    const gmailButton = [...container.querySelectorAll("button")]
+      .find((button) => button.getAttribute("aria-label") === "Gmail coming soon");
+    expect(gmailButton).toBeTruthy();
+    expect(gmailButton?.hasAttribute("disabled")).toBe(true);
+    act(() => {
+      gmailButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it("renders a Feishu-safe prefilled bot name for long agent names", () => {
     const container = render(<AgentIntegrationsTab agent={agent({
       name: "ZST613 Bot 1782103161531",
     })} orgId="org-1" />);
+    const setupButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Set up"));
 
-    expect(container.textContent).toContain("Create a Feishu bot named ZST613 Bot 178210316153 - Rudder");
-    expect(container.textContent).not.toContain("ZST613 Bot 1782103161531 - Rudde");
+    act(() => {
+      setupButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("Create a Feishu bot named ZST613 Bot 178210316153 - Rudder");
+    expect(dialog?.textContent).not.toContain("ZST613 Bot 1782103161531 - Rudde");
   });
 
   it("shows a reconnect prompt when a previous Feishu integration is revoked", () => {
@@ -197,16 +374,54 @@ describe("AgentIntegrationsTab", () => {
       })}
       orgId="org-1"
     />);
+    const setupButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Set up"));
+
+    act(() => {
+      setupButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]');
 
     expect(container.textContent).toContain("Disconnected");
-    expect(container.textContent).toContain("Reconnect a Feishu bot named Wesley - Rudder");
-    expect(container.textContent).toContain("Connect");
-    expect(container.textContent).toContain("cli_a_app");
+    expect(dialog?.textContent).toContain("Reconnect a Feishu bot named Wesley - Rudder");
+    expect(dialog?.textContent).toContain("Connect");
+    expect(dialog?.textContent).toContain("cli_a_app");
+  });
+
+  it("does not list revoked Feishu integrations in manage view", () => {
+    const container = render(<AgentIntegrationsTab
+      agent={agent({
+        integrations: [
+          integration({
+            status: "revoked",
+            revokedAt: new Date("2026-06-18T02:00:00.000Z"),
+          }),
+        ],
+      })}
+      orgId="org-1"
+    />);
+    const manageButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === "Manage");
+
+    act(() => {
+      manageButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(container.textContent).not.toContain("No connected integrations");
+    expect(container.textContent).not.toContain("cli_a_app");
+    expect(container.textContent).toContain("Rudder MCP tools");
   });
 
   it("opens the Feishu setup URL from the agent detail tab", async () => {
     const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
-    const connectButton = [...container.querySelectorAll("button")]
+    const setupButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Set up"));
+    act(() => {
+      setupButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const connectButton = [...dialog!.querySelectorAll("button")]
       .find((button) => button.textContent?.includes("Connect"));
 
     expect(connectButton).toBeTruthy();
@@ -226,8 +441,8 @@ describe("AgentIntegrationsTab", () => {
       "_blank",
       "noopener,noreferrer",
     );
-    expect(container.textContent).toContain("Waiting for Feishu authorization");
-    expect(container.textContent).toContain("Finish setup");
+    expect(dialog?.textContent).toContain("Waiting for Feishu authorization");
+    expect(dialog?.textContent).toContain("Finish setup");
   });
 
   it("polls the setup session and refreshes agent integration state after Feishu authorization", async () => {
@@ -248,7 +463,14 @@ describe("AgentIntegrationsTab", () => {
       }),
     });
     const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
-    const connectButton = [...container.querySelectorAll("button")]
+    const setupButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Set up"));
+
+    act(() => {
+      setupButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const connectButton = [...dialog!.querySelectorAll("button")]
       .find((button) => button.textContent?.includes("Connect"));
 
     await act(async () => {
@@ -267,7 +489,13 @@ describe("AgentIntegrationsTab", () => {
 
   it("updates setup copy when Lark Global is selected", () => {
     const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
-    const larkButton = [...container.querySelectorAll("button")]
+    const setupButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Set up"));
+    act(() => {
+      setupButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const larkButton = [...dialog!.querySelectorAll("button")]
       .find((button) => button.textContent?.includes("Lark Global"));
 
     expect(larkButton).toBeTruthy();
@@ -275,20 +503,79 @@ describe("AgentIntegrationsTab", () => {
       larkButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
 
-    expect(container.textContent).toContain("Create a Lark bot named Wesley - Rudder");
-    expect(container.textContent).toContain("opens Lark with the bot name prefilled");
+    expect(dialog?.textContent).toContain("Create a Lark bot named Wesley - Rudder");
+    expect(dialog?.textContent).toContain("opens Lark with the bot name prefilled");
   });
 
-  it("renders configured Feishu integration metadata and actions", () => {
+  it("renders configured Feishu integration metadata and actions in manage view", () => {
     const container = render(<AgentIntegrationsTab agent={agent({ integrations: [integration()] })} orgId="org-1" />);
+    const manageButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === "Manage");
+
+    act(() => {
+      manageButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
 
     expect(container.textContent).toContain("Connected");
+    expect(container.textContent).not.toContain("1 of 10 connected");
     expect(container.textContent).toContain("cli_a_app");
     expect(container.textContent).toContain("ou_bot");
     expect(container.textContent).toContain("Feishu CN");
-    expect(container.textContent).toContain("Credential stored");
     expect(container.textContent).not.toContain("secret-1");
     expect(container.textContent).toContain("Disconnect");
+  });
+
+  it("opens the custom API configuration form in a modal with agent-scoped defaults", () => {
+    const container = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
+    const configureButton = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Configure"));
+
+    act(() => {
+      configureButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    expect(dialog?.textContent).toContain("Connect Custom API");
+    expect(dialog?.textContent).toContain("Choose whether this integration is limited to this agent");
+    expect(dialog?.textContent).toContain("This agent");
+    expect(dialog?.textContent).toContain("Organization");
+    expect(dialog?.textContent).toContain("Base URL");
+    expect(dialog?.textContent).toContain("Credential value");
+    expect(dialog?.querySelector('input[placeholder="https://api.example.com"]')).toBeTruthy();
+    expect(dialog?.querySelector(".md\\:grid-cols-2")).toBeNull();
+    expect(dialog?.querySelector('button[aria-label="Connect Custom API"] svg')).toBeNull();
+    const scopeControl = [...dialog!.querySelectorAll("div")]
+      .find((element) => element.textContent?.trim() === "This agentOrganization");
+    const scopeAgentButton = [...dialog!.querySelectorAll("button")]
+      .find((button) => button.textContent === "This agent");
+    expect(scopeControl?.className).toContain("rounded-[calc(var(--radius-sm)-1px)]");
+    expect(scopeAgentButton?.className).toContain("rounded-[2px]");
+    expect(scopeAgentButton?.className).toContain("first:rounded-l-[calc(var(--radius-sm)-2px)]");
+
+    const cancelButton = [...dialog!.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Cancel"));
+    act(() => {
+      cancelButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("renders connected custom integration scope and tool metadata", () => {
+    mockCustomIntegrationsData.rows = [customIntegration()];
+    const withCustom = render(<AgentIntegrationsTab agent={agent()} orgId="org-1" />);
+    const manageButton = [...withCustom.querySelectorAll("button")]
+      .find((button) => button.textContent === "Manage");
+
+    act(() => {
+      manageButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(withCustom.textContent).toContain("Linear MCP");
+    expect(withCustom.textContent).toContain("This agent only");
+    expect(withCustom.textContent).toContain("custom.linear-mcp.search_issues");
+    expect(withCustom.textContent).toContain("Credential stored");
   });
 });
 

@@ -6,7 +6,11 @@ const jobParametersSchema = {
   properties: {
     template: {
       type: "string",
-      description: "Gateway template name, such as codex_agent, gbrain_query, ask_kb, hermes_gateway_restart, or obsidian_maintain_sync.",
+      description: "Gateway template name, such as codex_agent, gbrain_query, ask_kb, hermes_project, hermes_gateway_restart, obsidian_writer_closeout, or obsidian_full_maintenance.",
+    },
+    requestId: {
+      type: "string",
+      description: "Stable idempotency key for async job starts. Reuse only with an identical payload.",
     },
     workspace: {
       type: "string",
@@ -48,6 +52,75 @@ const jobParametersSchema = {
       minimum: 0,
       maximum: 3600,
       default: 120,
+    },
+  },
+  additionalProperties: false,
+} as const;
+
+const discordThreadSchema = {
+  type: "object",
+  description: "Optional Discord relay metadata for Hermes jobs. Discord credentials stay on the Mac mini gateway; Rudder forwards ids and parity intent only.",
+  properties: {
+    enabled: {
+      type: "boolean",
+      default: true,
+      description: "Set false to explicitly disable a caller-provided relay object.",
+    },
+    guildId: {
+      type: "string",
+      description: "Optional Discord guild id. Omit when the Mac gateway has a configured default.",
+    },
+    channelId: {
+      type: "string",
+      description: "Optional Discord channel id for the parent channel.",
+    },
+    channelName: {
+      type: "string",
+      default: "general",
+      description: "Parent Discord channel name when channelId is omitted.",
+    },
+    threadId: {
+      type: "string",
+      description: "Existing Discord thread id. Omit to let the Mac gateway create or locate a request thread.",
+    },
+    threadName: {
+      type: "string",
+      description: "Requested thread name when the Mac gateway creates a thread.",
+    },
+    sourceMessageId: {
+      type: "string",
+      description: "Optional source message id to anchor the Discord thread.",
+    },
+    relayMode: {
+      type: "string",
+      enum: ["metadata_only", "final_only", "progress_and_final"],
+      default: "progress_and_final",
+      description: "How much of the Hermes job should be reflected in Discord.",
+    },
+    createThread: {
+      type: "boolean",
+      default: true,
+      description: "Whether the Mac gateway may create a Discord thread when threadId is omitted.",
+    },
+    includeStreams: {
+      type: "boolean",
+      default: true,
+      description: "Mirror live streamed text/progress events when relayMode allows it.",
+    },
+    includeToolCalls: {
+      type: "boolean",
+      default: true,
+      description: "Mirror tool-call activity when the Hermes gateway exposes it.",
+    },
+    includeAnswers: {
+      type: "boolean",
+      default: true,
+      description: "Mirror final answer content.",
+    },
+    includeFollowUps: {
+      type: "boolean",
+      default: true,
+      description: "Mirror follow-up questions and required next actions.",
     },
   },
   additionalProperties: false,
@@ -104,11 +177,6 @@ const manifest: PaperclipPluginManifestV1 = {
         minimum: 1,
         maximum: 500,
       },
-      gatewayToken: {
-        type: "string",
-        title: "Development token fallback",
-        description: "Use only for local development if secret refs are unavailable.",
-      },
     },
   },
   tools: [
@@ -123,6 +191,23 @@ const manifest: PaperclipPluginManifestV1 = {
       displayName: "Start Mac Mini Job",
       description: "Starts a policy-gated local gateway job and optionally streams events while waiting.",
       parametersSchema: jobParametersSchema,
+    },
+    {
+      name: TOOL_NAMES.uploadArtifact,
+      displayName: "Upload Mac Mini Artifact",
+      description: "Uploads large text/base64 payloads to the Mac mini gateway artifact store for follow-up jobs.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          content: { type: "string" },
+          contentBase64: { type: "string" },
+          description: { type: "string" },
+          filename: { type: "string" },
+          contentType: { type: "string" },
+          chunkBytes: { type: "number", minimum: 1, maximum: 512000, default: 512000 },
+        },
+        additionalProperties: false,
+      },
     },
     {
       name: TOOL_NAMES.jobStatus,
@@ -160,6 +245,7 @@ const manifest: PaperclipPluginManifestV1 = {
         required: ["prompt"],
         properties: {
           prompt: { type: "string", minLength: 1 },
+          requestId: { type: "string" },
           workspace: { type: "string", default: "ch920425" },
           cwd: { type: "string" },
           locks: { type: "array", items: { type: "string" } },
@@ -179,6 +265,7 @@ const manifest: PaperclipPluginManifestV1 = {
         required: ["question"],
         properties: {
           question: { type: "string", minLength: 1 },
+          requestId: { type: "string" },
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
           timeout_seconds: { type: "number", minimum: 1 },
@@ -195,9 +282,32 @@ const manifest: PaperclipPluginManifestV1 = {
         required: ["question"],
         properties: {
           question: { type: "string", minLength: 1 },
+          requestId: { type: "string" },
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
           timeout_seconds: { type: "number", minimum: 1 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.hermesProject,
+      displayName: "Start Mac Mini Hermes Project",
+      description: "Runs long-horizon Hermes project work through the Mac mini hermes_project template with optional commit/push/restart controls.",
+      parametersSchema: {
+        type: "object",
+        required: ["prompt"],
+        properties: {
+          prompt: { type: "string", minLength: 1 },
+          requestId: { type: "string" },
+          commit: { type: "boolean" },
+          push: { type: "boolean" },
+          restart_gateway: { type: "boolean" },
+          target_branch: { type: "string" },
+          discordThread: discordThreadSchema,
+          wait: { type: "boolean", default: true },
+          followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
+          timeout_seconds: { type: "number", minimum: 1, default: 3600 },
         },
         additionalProperties: false,
       },
@@ -209,6 +319,7 @@ const manifest: PaperclipPluginManifestV1 = {
       parametersSchema: {
         type: "object",
         properties: {
+          requestId: { type: "string" },
           wait: { type: "boolean", default: true },
           followSeconds: { type: "number", minimum: 0, maximum: 3600, default: 120 },
         },

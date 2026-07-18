@@ -1,5 +1,7 @@
 import type { Db } from "@rudderhq/db";
 import {
+  agentIntegrationChatBindings,
+  agentIntegrations,
   agents,
   approvals,
   assets,
@@ -14,8 +16,8 @@ import {
   messengerCustomGroups,
   organizations
 } from "@rudderhq/db";
-import { sanitizeChatStructuredPayload, type ChatQueuedMessagePayload, type ChatStreamTranscriptEntry } from "@rudderhq/shared";
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, sql } from "drizzle-orm";
+import { MESSENGER_FORK_GROUP_DEFAULT_ICON, sanitizeChatStructuredPayload, type ChatConversationMutability, type ChatQueuedMessagePayload, type ChatStreamTranscriptEntry } from "@rudderhq/shared";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
@@ -43,8 +45,30 @@ type ConversationSummaryCursor = {
   title: string;
   threadKey: string;
 };
+type ConversationSourceMetadata = {
+  source: "agent_integration";
+  provider: string;
+  integrationId: string;
+  externalChatId: string;
+  externalChatType: string;
+};
 type ContextLinkRow = typeof chatContextLinks.$inferSelect;
 type ApprovalRow = typeof approvals.$inferSelect;
+
+function conversationMutability(
+  row: ConversationRow,
+  sourceMetadata: ConversationSourceMetadata | null | undefined,
+  sourceMetadataByConversationId: Map<string, ConversationSourceMetadata>,
+): ChatConversationMutability {
+  if (sourceMetadata) return "external_bound_chat";
+  if (
+    (row.forkedFromConversationId && sourceMetadataByConversationId.has(row.forkedFromConversationId)) ||
+    (row.forkRootConversationId && sourceMetadataByConversationId.has(row.forkRootConversationId))
+  ) {
+    return "native_fork_from_external";
+  }
+  return "native_chat";
+}
 
 import {
   buildSearchSnippet,
@@ -137,6 +161,12 @@ export function chatService(db: Db) {
           isNull(chatMessages.supersededAt),
           visibleIncomingMessageSql(),
           gt(chatMessages.createdAt, chatConversationUserStates.lastReadAt),
+          sql<boolean>`not exists (
+            select 1
+            from ${agentIntegrationChatBindings}
+            where ${agentIntegrationChatBindings.orgId} = ${orgId}
+              and ${agentIntegrationChatBindings.conversationId} = ${chatMessages.conversationId}
+          )`,
         ),
       )
       .groupBy(chatMessages.conversationId);
@@ -161,6 +191,72 @@ export function chatService(db: Db) {
       )
       .groupBy(chatMessages.conversationId);
     return new Set(rows.map((row) => row.conversationId));
+  }
+
+  async function listConversationSourceMetadata(orgId: string, conversationIds: string[]) {
+    if (conversationIds.length === 0) return new Map<string, ConversationSourceMetadata>();
+    const rows = await db
+      .select({
+        conversationId: agentIntegrationChatBindings.conversationId,
+        integrationId: agentIntegrationChatBindings.integrationId,
+        provider: agentIntegrations.provider,
+        externalChatId: agentIntegrationChatBindings.externalChatId,
+        externalChatType: agentIntegrationChatBindings.externalChatType,
+      })
+      .from(agentIntegrationChatBindings)
+      .innerJoin(agentIntegrations, eq(agentIntegrations.id, agentIntegrationChatBindings.integrationId))
+      .where(
+        and(
+          eq(agentIntegrationChatBindings.orgId, orgId),
+          inArray(agentIntegrationChatBindings.conversationId, conversationIds),
+        ),
+      )
+      .orderBy(agentIntegrationChatBindings.createdAt);
+    const map = new Map<string, ConversationSourceMetadata>();
+    for (const row of rows) {
+      if (map.has(row.conversationId)) continue;
+      map.set(row.conversationId, {
+        source: "agent_integration",
+        provider: row.provider,
+        integrationId: row.integrationId,
+        externalChatId: row.externalChatId,
+        externalChatType: row.externalChatType,
+      });
+    }
+    const missingConversationIds = conversationIds.filter((id) => !map.has(id));
+    if (missingConversationIds.length === 0) return map;
+
+    const historicalRows = await db
+      .select({
+        conversationId: chatMessages.conversationId,
+        payload: chatMessages.structuredPayload,
+      })
+      .from(chatMessages)
+      .where(
+        and(
+          eq(chatMessages.orgId, orgId),
+          inArray(chatMessages.conversationId, missingConversationIds),
+          sql<boolean>`${chatMessages.structuredPayload}->>'source' = 'agent_integration'`,
+          sql<boolean>`${chatMessages.structuredPayload}->>'provider' = 'feishu'`,
+        ),
+      )
+      .orderBy(chatMessages.createdAt);
+    for (const row of historicalRows) {
+      if (map.has(row.conversationId)) continue;
+      const payload = row.payload ?? {};
+      const integrationId = typeof payload.integrationId === "string" ? payload.integrationId : null;
+      const externalChatId = typeof payload.externalChatId === "string" ? payload.externalChatId : null;
+      const externalChatType = typeof payload.externalChatType === "string" ? payload.externalChatType : null;
+      if (!integrationId || !externalChatId || !externalChatType) continue;
+      map.set(row.conversationId, {
+        source: "agent_integration",
+        provider: "feishu",
+        integrationId,
+        externalChatId,
+        externalChatType,
+      });
+    }
+    return map;
   }
 
   async function listLatestReplyPreviews(orgId: string, conversationIds: string[]) {
@@ -344,6 +440,12 @@ export function chatService(db: Db) {
     }
 
     const conversationIds = rows.map((row) => row.id);
+    const sourceLookupConversationIds = [
+      ...new Set([
+        ...conversationIds,
+        ...rows.flatMap((row) => [row.forkedFromConversationId, row.forkRootConversationId].filter((id): id is string => Boolean(id))),
+      ]),
+    ];
     const orgId = rows[0]?.orgId ?? null;
 
     const [
@@ -354,6 +456,7 @@ export function chatService(db: Db) {
       pendingProposalConversationIds,
       latestReplyPreviewsByConversationId,
       userMessageSummariesByConversationId,
+      sourceMetadataByConversationId,
     ] = await Promise.all([
       listContextLinksForConversationIds(db, rows.map((row) => row.id)),
       listPrimaryIssues(db, rows),
@@ -372,22 +475,33 @@ export function chatService(db: Db) {
       orgId
         ? listUserMessageSummaries(orgId, conversationIds)
         : Promise.resolve(new Map<string, { count: number; latestPreview: string | null }>()),
+      orgId
+        ? listConversationSourceMetadata(orgId, sourceLookupConversationIds)
+        : Promise.resolve(new Map<string, ConversationSourceMetadata>()),
     ]);
-    return rows.map((row) => ({
-      ...row,
-      primaryIssue: row.primaryIssueId ? (primaryIssuesById.get(row.primaryIssueId) ?? null) : null,
-      latestReplyPreview: latestReplyPreviewsByConversationId.get(row.id) ?? null,
-      latestUserMessagePreview: userMessageSummariesByConversationId.get(row.id)?.latestPreview ?? null,
-      userMessageCount: userMessageSummariesByConversationId.get(row.id)?.count ?? 0,
-      contextLinks: contextLinksByConversationId.get(row.id) ?? [],
-      lastReadAt: userStatesByConversationId.get(row.id)?.lastReadAt ?? null,
-      isPinned: Boolean(userStatesByConversationId.get(row.id)?.pinnedAt),
-      unreadCount: unreadCountsByConversationId.get(row.id) ?? 0,
-      isUnread: (unreadCountsByConversationId.get(row.id) ?? 0) > 0,
-      needsAttention:
-        (unreadCountsByConversationId.get(row.id) ?? 0) > 0 ||
-        pendingProposalConversationIds.has(row.id),
-    }));
+    return rows.map((row) => {
+      const sourceMetadata = sourceMetadataByConversationId.get(row.id) ?? null;
+      const isExternalBound = Boolean(sourceMetadata);
+      const unreadCount = isExternalBound ? 0 : (unreadCountsByConversationId.get(row.id) ?? 0);
+      return {
+        ...row,
+        primaryIssue: row.primaryIssueId ? (primaryIssuesById.get(row.primaryIssueId) ?? null) : null,
+        latestReplyPreview: latestReplyPreviewsByConversationId.get(row.id) ?? null,
+        latestUserMessagePreview: userMessageSummariesByConversationId.get(row.id)?.latestPreview ?? null,
+        userMessageCount: userMessageSummariesByConversationId.get(row.id)?.count ?? 0,
+        contextLinks: contextLinksByConversationId.get(row.id) ?? [],
+        sourceMetadata,
+        mutability: conversationMutability(row, sourceMetadata, sourceMetadataByConversationId),
+        lastReadAt: userStatesByConversationId.get(row.id)?.lastReadAt ?? null,
+        isPinned: Boolean(userStatesByConversationId.get(row.id)?.pinnedAt),
+        unreadCount,
+        isUnread: unreadCount > 0,
+        needsAttention: !isExternalBound && (
+          unreadCount > 0 ||
+          pendingProposalConversationIds.has(row.id)
+        ),
+      };
+    });
   }
 
   async function hydrateConversationSummaries(rows: ConversationRow[], userId?: string | null) {
@@ -396,6 +510,12 @@ export function chatService(db: Db) {
     }
 
     const conversationIds = rows.map((row) => row.id);
+    const sourceLookupConversationIds = [
+      ...new Set([
+        ...conversationIds,
+        ...rows.flatMap((row) => [row.forkedFromConversationId, row.forkRootConversationId].filter((id): id is string => Boolean(id))),
+      ]),
+    ];
     const orgId = rows[0]?.orgId ?? null;
 
     const [
@@ -404,6 +524,7 @@ export function chatService(db: Db) {
       pendingProposalConversationIds,
       latestReplyPreviewsByConversationId,
       userMessageSummariesByConversationId,
+      sourceMetadataByConversationId,
     ] = await Promise.all([
       userId && orgId
         ? listConversationUserStates(orgId, userId, conversationIds)
@@ -420,20 +541,31 @@ export function chatService(db: Db) {
       orgId
         ? listUserMessageSummaries(orgId, conversationIds)
         : Promise.resolve(new Map<string, { count: number; latestPreview: string | null }>()),
+      orgId
+        ? listConversationSourceMetadata(orgId, sourceLookupConversationIds)
+        : Promise.resolve(new Map<string, ConversationSourceMetadata>()),
     ]);
-    return rows.map((row) => ({
-      ...row,
-      latestReplyPreview: latestReplyPreviewsByConversationId.get(row.id) ?? null,
-      latestUserMessagePreview: userMessageSummariesByConversationId.get(row.id)?.latestPreview ?? null,
-      userMessageCount: userMessageSummariesByConversationId.get(row.id)?.count ?? 0,
-      lastReadAt: userStatesByConversationId.get(row.id)?.lastReadAt ?? null,
-      isPinned: Boolean(userStatesByConversationId.get(row.id)?.pinnedAt),
-      unreadCount: unreadCountsByConversationId.get(row.id) ?? 0,
-      isUnread: (unreadCountsByConversationId.get(row.id) ?? 0) > 0,
-      needsAttention:
-        (unreadCountsByConversationId.get(row.id) ?? 0) > 0 ||
-        pendingProposalConversationIds.has(row.id),
-    }));
+    return rows.map((row) => {
+      const sourceMetadata = sourceMetadataByConversationId.get(row.id) ?? null;
+      const isExternalBound = Boolean(sourceMetadata);
+      const unreadCount = isExternalBound ? 0 : (unreadCountsByConversationId.get(row.id) ?? 0);
+      return {
+        ...row,
+        latestReplyPreview: latestReplyPreviewsByConversationId.get(row.id) ?? null,
+        latestUserMessagePreview: userMessageSummariesByConversationId.get(row.id)?.latestPreview ?? null,
+        userMessageCount: userMessageSummariesByConversationId.get(row.id)?.count ?? 0,
+        sourceMetadata,
+        mutability: conversationMutability(row, sourceMetadata, sourceMetadataByConversationId),
+        lastReadAt: userStatesByConversationId.get(row.id)?.lastReadAt ?? null,
+        isPinned: Boolean(userStatesByConversationId.get(row.id)?.pinnedAt),
+        unreadCount,
+        isUnread: unreadCount > 0,
+        needsAttention: !isExternalBound && (
+          unreadCount > 0 ||
+          pendingProposalConversationIds.has(row.id)
+        ),
+      };
+    });
   }
 
   async function getConversationOrThrow(id: string) {
@@ -557,7 +689,12 @@ export function chatService(db: Db) {
         completedAt: now,
         updatedAt: now,
       })
-      .where(eq(chatGenerations.id, generationId))
+      .where(
+        and(
+          eq(chatGenerations.id, generationId),
+          inArray(chatGenerations.status, ["active", "tool_busy", "closing"]),
+        ),
+      )
       .returning();
     return row ?? null;
   }
@@ -1174,7 +1311,7 @@ export function chatService(db: Db) {
   }
 
   function forkSystemEventBody(sourceConversation: ConversationRow, sourceMessageId: string | null) {
-    const messageSuffix = sourceMessageId ? ` at message ${sourceMessageId}` : "";
+    const messageSuffix = sourceMessageId ? " at message" : "";
     return `Forked from [${sourceConversation.title}](chat://${sourceConversation.id})${messageSuffix}.`;
   }
 
@@ -1220,7 +1357,7 @@ export function chatService(db: Db) {
         orgId,
         userId,
         name: name.trim() || "Forked conversation",
-        icon: "git-branch::blue",
+        icon: MESSENGER_FORK_GROUP_DEFAULT_ICON,
         sortOrder: (lastGroup?.sortOrder ?? -1) + 1,
         updatedAt: now,
       })
@@ -1302,13 +1439,23 @@ export function chatService(db: Db) {
         eq(chatMessages.orgId, input.orgId),
         isNull(chatMessages.supersededAt),
       ];
+      let forkSourceCreatedAt: Date | null = null;
       if (input.sourceMessageId) {
         const sourceMessage = await tx
-          .select({ id: chatMessages.id })
+          .select({
+            id: chatMessages.id,
+            kind: chatMessages.kind,
+            role: chatMessages.role,
+            createdAt: chatMessages.createdAt,
+          })
           .from(chatMessages)
           .where(and(...messageConditions, eq(chatMessages.id, input.sourceMessageId)))
           .then((rows) => rows[0] ?? null);
         if (!sourceMessage) throw unprocessable("Fork source message must belong to the source conversation");
+        if (sourceMessage.role !== "assistant" || sourceMessage.kind !== "message") {
+          throw unprocessable("Fork source message must be an assistant response");
+        }
+        forkSourceCreatedAt = sourceMessage.createdAt;
       }
 
       const now = new Date();
@@ -1355,7 +1502,12 @@ export function chatService(db: Db) {
       const messagesToCopy = await tx
         .select()
         .from(chatMessages)
-        .where(and(...messageConditions))
+        .where(and(
+          ...messageConditions,
+          ...(forkSourceCreatedAt && input.sourceMessageId
+            ? [or(lt(chatMessages.createdAt, forkSourceCreatedAt), eq(chatMessages.id, input.sourceMessageId))]
+            : []),
+        ))
         .orderBy(chatMessages.createdAt, chatMessages.id);
       const forkMessages = input.sourceMessageId
         ? messagesToCopy.slice(0, messagesToCopy.findIndex((message) => message.id === input.sourceMessageId) + 1)
@@ -1371,7 +1523,7 @@ export function chatService(db: Db) {
           structuredPayload: null,
           approvalId: null,
           runId: null,
-          replyingAgentId: null,
+          replyingAgentId: message.replyingAgentId,
           chatTurnId: null,
           turnVariant: 0,
           createdAt: message.createdAt,
@@ -1389,8 +1541,10 @@ export function chatService(db: Db) {
           status: "completed",
           body: forkSystemEventBody(source, input.sourceMessageId ?? null),
           structuredPayload: {
+            eventType: "chat_fork",
             type: "chat_fork",
             sourceConversationId: source.id,
+            sourceConversationTitle: source.title,
             sourceMessageId: input.sourceMessageId ?? null,
             forkRootConversationId: rootConversationId,
           },
@@ -1435,14 +1589,14 @@ export function chatService(db: Db) {
       return getById(id);
   }
 
-  async function updateDefaultTitle(id: string, title: string) {
+  async function updateDefaultTitle(id: string, title: string, expectedCurrentTitle = "New chat") {
     const [updated] = await db
       .update(chatConversations)
       .set({
         title,
         updatedAt: new Date(),
       })
-      .where(and(eq(chatConversations.id, id), eq(chatConversations.title, "New chat")))
+      .where(and(eq(chatConversations.id, id), eq(chatConversations.title, expectedCurrentTitle)))
       .returning();
     if (!updated) return null;
     return getById(id);

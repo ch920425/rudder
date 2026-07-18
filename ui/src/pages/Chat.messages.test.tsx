@@ -128,6 +128,7 @@ function renderChatMessageItem(messageToRender: ChatMessage) {
           id: "chat-1",
           orgId: "org-1",
           status: "active",
+          mutability: "native_chat",
           title: "Plain text chat",
           summary: null,
           preferredAgentId: null,
@@ -222,7 +223,7 @@ describe("ChatMessagesLoadingState", () => {
 });
 
 describe("user chat message rendering", () => {
-  it("exposes a fork action on persisted chat messages", () => {
+  it("does not expose a fork action on user messages", () => {
     const container = renderChatMessageItem(message({
       role: "user",
       kind: "message",
@@ -230,7 +231,7 @@ describe("user chat message rendering", () => {
       body: "Try this angle",
     }));
 
-    expect(container.querySelector('button[aria-label="Fork from here"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Fork from here"]')).toBeNull();
   });
 
   it("keeps user-authored markdown syntax literal while preserving links and Rudder references", () => {
@@ -440,6 +441,19 @@ describe("user chat message rendering", () => {
   });
 });
 
+describe("assistant chat message rendering", () => {
+  it("exposes a fork action on persisted assistant responses", () => {
+    const container = renderChatMessageItem(message({
+      role: "assistant",
+      kind: "message",
+      status: "completed",
+      body: "Fork from this answer",
+    }));
+
+    expect(container.querySelector('button[aria-label="Fork from here"]')).not.toBeNull();
+  });
+});
+
 describe("failed chat transcript rendering", () => {
   it("keeps failed process details and the failed assistant message visibly marked", () => {
     const entries: TranscriptEntry[] = [
@@ -478,6 +492,7 @@ describe("failed chat transcript rendering", () => {
             id: "chat-1",
             orgId: "org-1",
             status: "active",
+            mutability: "native_chat",
             title: "Failed chat",
             summary: null,
             preferredAgentId: null,

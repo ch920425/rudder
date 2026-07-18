@@ -720,7 +720,11 @@ describe("heartbeat managed workspace preflight", () => {
       const latestRun = await getRun(run!.id);
       if (latestRun?.status !== "failed") return false;
       const events = await getRunEvents(run!.id);
-      return events.some((event) => event.eventType === "adapter.forbidden_marker");
+      return (
+        models.length === 2 &&
+        events.some((event) => event.eventType === "adapter.forbidden_marker") &&
+        events.filter((event) => event.eventType === "adapter.invoke").length === 2
+      );
     });
 
     expect(models).toEqual(["primary-model", "backup-model"]);
@@ -916,9 +920,9 @@ describe("heartbeat managed workspace preflight", () => {
 
     const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as { prompt: string };
     expect(capture.prompt).toContain("## Recent Rudder Context");
-    expect(capture.prompt).toContain(`#### today memory/${todayKey}.md`);
+    expect(capture.prompt).toContain(`#### today memory: ${todayKey}.md`);
     expect(capture.prompt).toContain("- Today startup memory signal");
-    expect(capture.prompt).toContain(`#### yesterday memory/${yesterdayKey}.md`);
+    expect(capture.prompt).toContain(`#### yesterday memory: ${yesterdayKey}.md`);
     expect(capture.prompt).toContain("- Yesterday startup memory signal");
     expect(capture.prompt).toContain("| Issue | Status | Role | Assignee | Reviewer | Created | Updated | Title | Summary |");
     expect(capture.prompt).toContain("| `RD-421` | `in_review` | assignee |");
@@ -927,9 +931,11 @@ describe("heartbeat managed workspace preflight", () => {
     expect(capture.prompt).toContain(`| \`${chatId}\` |`);
     expect(capture.prompt).toContain("Agent run startup memory | 默认装载今天和昨天的 memory md");
     expect(capture.prompt).not.toContain("recent runs");
+    expect(capture.prompt).not.toContain("# Rudder Heartbeat Instruction");
 
     const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
     expect(updatedRun?.contextSnapshot).toMatchObject({
+      rudderScene: "issue",
       rudderStartupContextMetrics: {
         recentIssuesCount: 1,
         recentChatsCount: 1,
@@ -953,7 +959,9 @@ describe("heartbeat managed workspace preflight", () => {
       promptSanitizedForPersistence: true,
     });
     const persistedAdapterPayload = JSON.stringify(adapterInvoke?.payload ?? {});
-    expect(persistedAdapterPayload).toContain("[startup context omitted from persisted prompt]");
+    expect(persistedAdapterPayload).toContain(`#### today memory: ${todayKey}.md`);
+    expect(persistedAdapterPayload).toContain(`#### yesterday memory: ${yesterdayKey}.md`);
+    expect(persistedAdapterPayload).not.toContain("[startup context omitted from persisted prompt]");
     expect(persistedAdapterPayload).not.toContain("Today startup memory signal");
     expect(persistedAdapterPayload).not.toContain("Yesterday startup memory signal");
     expect(persistedAdapterPayload).not.toContain("默认装载今天和昨天的 memory md");

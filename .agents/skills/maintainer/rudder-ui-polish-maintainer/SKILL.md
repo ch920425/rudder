@@ -1,18 +1,6 @@
 ---
 name: rudder-ui-polish-maintainer
-description: >
-  Execute screenshot-driven Rudder UI polish and narrow visible interaction
-  fixes. Use when the user points at a Rudder screen or screenshot and asks to
-  adjust density, alignment, badges, labels, cards, menus, hover affordances,
-  empty states, redundant pages, onboarding steps, or other narrow
-  small-to-medium UI behavior, especially with Chinese prompts like "这里有点丑",
-  "对齐一下", "去掉这个页面", "改成这个 UI", "先说说/优化一下", or
-  "弄个截图给我看".
-  Also use for narrow UI fixes even when the user mentions an advisor/reviewer
-  skill, unless they explicitly ask for reviewer agents, repeated review rounds,
-  or an acceptance gate.
-  Prefer build-advisor for pure advice with no implementation request, and
-  advisor-review-loop-maintainer for high-stakes proposal plus reviewer gates.
+description: "Use when implementing screenshot-driven or narrow Rudder UI polish: density, alignment, spacing, labels, cards, menus, hover states, empty states, onboarding steps, redundant pages, compact workflows, screenshots, or small visible interaction fixes."
 ---
 
 # Rudder UI Polish Maintainer
@@ -101,7 +89,7 @@ Gather only the context needed for this UI surface:
 
 - current route, component, and API client involved
 - relevant nearby tests
-- `doc/DESIGN.md` for visible UI defaults when the change is layout-sensitive
+- `doc/engineering/DESIGN.md` for visible UI defaults when the change is layout-sensitive
 - existing components, tokens, icons, and status labels before inventing new UI
 - screenshot or browser state when the user provided or requested visual proof
 

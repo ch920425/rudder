@@ -14,6 +14,7 @@ import {
   discoverExternalCodexSkillDisablePaths,
   realizeManagedCodexSkillEntries,
   resolveManagedCodexHomeDir,
+  resolveManagedMcpServers,
   resolveTrustedOperatorHome,
 } from "./codex-home.js";
 
@@ -83,6 +84,7 @@ export async function syncCodexSkills(
     path.join(sharedCodexHome, "skills"),
     path.join(configuredCwd, ".agents", "skills"),
   ]);
+  const managedMcpServers = resolveManagedMcpServers(ctx.config);
   await realizeManagedCodexSkillEntries(
     sourceEnv,
     resolveManagedCodexHomeDir(process.env, ctx.orgId, ctx.agentId),
@@ -90,7 +92,7 @@ export async function syncCodexSkills(
       .filter((entry) => desiredSkills.includes(entry.key))
       .map((entry) => entry.source),
     async () => {},
-    { disabledSkillPaths: externalCodexSkillPaths },
+    { disabledSkillPaths: externalCodexSkillPaths, managedMcpServers },
   ).catch(() => {});
   return buildCodexSkillSnapshot(ctx.orgId, ctx.agentId, ctx.config);
 }

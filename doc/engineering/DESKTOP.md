@@ -47,6 +47,9 @@ Recommended defaults:
   persistent CLI exists, `rudder start` is the equivalent direct form. Both
   check for newer CLI releases and install/launch the matching portable Desktop
   asset from the GitHub Release when needed.
+- `npx @rudderhq/cli@latest start --server-only` is the public server-only
+  install form. It prepares the matching persistent CLI and server runtime cache
+  without resolving, downloading, installing, or launching Desktop assets.
 
 Low-frequency escape hatches:
 
@@ -137,7 +140,32 @@ Rudder business data lives under the shared Rudder home:
 - embedded Postgres: `~/.rudder/instances/<instance>/db`
 - storage: `~/.rudder/instances/<instance>/data/storage`
 
+Organization workspaces are user work files and default to the user's Documents
+folder when `RUDDER_HOME` is not explicitly set:
+
+- macOS, Windows, and Linux default:
+  `~/Documents/Rudder/<org-folder>`
+- local folder map:
+  `~/Documents/Rudder/.rudder-organizations.json` records the
+  `<org-folder>` to organization-id mapping for this machine
+- explicit override:
+  `RUDDER_ORGANIZATION_WORKSPACE_HOME=/path/to/rudder-workspaces`
+- compatibility mode:
+  setting `RUDDER_HOME` keeps organization workspaces under
+  `~/.rudder/instances/<instance>/organizations/<org-storage-key>/workspaces`
+  unless `RUDDER_ORGANIZATION_WORKSPACE_HOME` is also set
+
+On startup or first workspace access, Rudder attempts to migrate the legacy
+workspace subtree from the instance root into the configured organization
+workspace home. This migration is silent when it succeeds. If the operating
+system blocks access to the Documents target, Rudder reports the source path,
+target path, and permission-oriented recovery guidance. On Windows, that
+guidance includes choosing a writable workspace home or running Rudder as
+administrator when local folder policy requires elevated access.
+
 Electron `userData` now stores only desktop-shell preferences such as window state. It is not the source of truth for Rudder config, database, or storage.
+Desktop also stores per-version release-note acknowledgement state there so a
+completed update can show the current version's changelog once after restart.
 
 Published CLI and Desktop starts install the server runtime into a versioned
 cache under `~/.rudder/runtimes/<version>`. Rudder automatically prunes old
@@ -185,6 +213,8 @@ pnpm --filter @rudderhq/desktop smoke
 ```
 
 `RUDDER_HOME` controls shared Rudder state. `RUDDER_DESKTOP_USER_DATA_DIR` only controls Electron shell preferences.
+Use `RUDDER_ORGANIZATION_WORKSPACE_HOME` when a smoke or manual run needs an
+isolated organization workspace root outside the user's Documents folder.
 
 ## Validation rules
 
@@ -237,15 +267,31 @@ falling back to the committed stable base version.
 Desktop artifacts are not published to npm. The CLI `start` command resolves
 the appropriate GitHub Release asset for the current platform, verifies
 `SHASUMS256.txt`, installs the app into a per-user location, and launches it.
+The CLI `start --server-only` path deliberately skips this Desktop asset flow
+and only prepares the npm-backed CLI/server runtime side.
 On macOS and Windows, `start` prefers the layered `shell` asset when the release
 publishes one. Shell assets keep the Electron shell and packaged desktop CLI,
 but load the server from the already prepared `~/.rudder/runtimes/<version>`
-cache instead of carrying the full packaged server and embedded PostgreSQL
-payload on every Desktop update. If the shell asset is missing, unchecked, or
-cannot be downloaded, `start` falls back to the full portable asset.
+cache instead of carrying the full packaged server on every Desktop update. The
+shell asset is eligible when the exact versioned runtime cache has been prepared.
+If the shell asset is missing, unchecked, or cannot be downloaded, `start` falls
+back to the full portable asset.
 Launching a shell asset directly without the matching runtime cache is not a
 supported install path; rerun `rudder start` so the CLI can prepare the runtime
 cache first, or install the full portable asset.
+
+Desktop assets do not bundle a PostgreSQL runtime by default. Local database
+startup uses an explicit operator-provided `RUDDER_POSTGRES_BIN_DIR` first, then
+the server runtime's npm-backed embedded PostgreSQL dependency. This keeps app
+downloads smaller and leaves database runtime ownership with the CLI/server
+runtime cache instead of the Electron shell. For a targeted escape hatch,
+setting `RUDDER_DESKTOP_BUNDLE_POSTGRES_RUNTIME=1` during staging prepares a
+PostgreSQL 18.4 payload under `desktop/.packaged/postgres-18.4/`; that explicit
+mode fails when `initdb`, `pg_ctl`, or `postgres` are missing, or when
+`postgres --version` is not PostgreSQL 18.4.
+`desktop/scripts/stage-server.mjs` runs `pnpm deploy` with the legacy deploy
+config scoped to that child process so pnpm 10+ and 11+ can still package the
+server from a workspace that does not use injected workspace packages.
 Downloaded Desktop assets are cached under `~/.rudder/desktop-assets/` by
 SHA-256 checksum so repeated installs or retries can reuse an already verified
 portable asset instead of downloading the full release again.
@@ -283,6 +329,6 @@ validation.
 
 This is a layered asset replacement path, not a binary-delta patcher. Fresh
 installs still download the server runtime and a Desktop app, but routine
-macOS/Windows Desktop updates avoid redownloading the embedded PostgreSQL
-payload when the release provides a shell asset and the matching runtime cache
-has already been prepared.
+macOS/Windows Desktop updates avoid redownloading the server runtime when the
+release provides a shell asset and the matching runtime cache has already been
+prepared.

@@ -80,6 +80,51 @@ type CapturePayload = {
   gitIdentity: GitIdentityCapture;
 };
 
+async function createSkillDir(root: string, name: string) {
+  const skillDir = path.join(root, name);
+  await fs.mkdir(skillDir, { recursive: true });
+  await fs.writeFile(path.join(skillDir, "SKILL.md"), `---\nname: ${name}\n---\n`, "utf8");
+  return skillDir;
+}
+
+async function createOperatorHomeSentinels(home: string) {
+  await fs.mkdir(path.join(home, ".ssh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".config", "gh"), { recursive: true });
+  await fs.mkdir(path.join(home, ".npm"), { recursive: true });
+  await fs.mkdir(path.join(home, ".vscode"), { recursive: true });
+  await fs.writeFile(path.join(home, ".npmrc"), "//registry.example/:_authToken=secret\n", "utf8");
+  await fs.writeFile(path.join(home, ".git-credentials"), "https://token@example.invalid\n", "utf8");
+  await fs.writeFile(path.join(home, ".ssh", "config"), "Host example\n", "utf8");
+  await fs.writeFile(path.join(home, ".config", "gh", "hosts.yml"), "github.com: {}\n", "utf8");
+  await fs.writeFile(path.join(home, ".npm", "sentinel"), "operator npm cache\n", "utf8");
+  await fs.writeFile(path.join(home, ".vscode", "settings.json"), "{}\n", "utf8");
+}
+
+async function expectNoOperatorHomeSentinelsInManagedHome(managedHome: string) {
+  for (const relativePath of [
+    ".npmrc",
+    ".git-credentials",
+    ".ssh",
+    ".config/gh",
+    ".npm",
+    ".vscode",
+  ]) {
+    await expect(fs.lstat(path.join(managedHome, relativePath))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }
+}
+
+async function createLegacyManagedCredentialBridgeSentinels(operatorHome: string, managedHome: string) {
+  await fs.mkdir(managedHome, { recursive: true });
+  for (const relativePath of [".npmrc", ".git-credentials", ".ssh", ".config/gh", ".npm", ".vscode"]) {
+    const source = path.join(operatorHome, relativePath);
+    const target = path.join(managedHome, relativePath);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.symlink(source, target);
+  }
+}
+
 describe("gemini execute", { timeout: 20_000 }, () => {
   it("passes prompt via --prompt and injects rudder env vars", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-gemini-execute-"));
@@ -92,6 +137,15 @@ describe("gemini execute", { timeout: 20_000 }, () => {
     const operatorSettingsPath = path.join(root, ".gemini", "settings.json");
     const operatorCredentialsPath = path.join(root, ".gemini", "oauth_creds.json");
     const operatorGoogleAccountsPath = path.join(root, ".gemini", "google_accounts.json");
+    const managedGeminiHome = path.join(
+      root,
+      ".rudder",
+      "instances",
+      "default",
+      "organizations",
+      "organization-1",
+      "gemini-home",
+    );
     const instructionsPath = path.join(root, "instructions", "AGENTS.md");
     const memoryPath = path.join(root, "instructions", "MEMORY.md");
     await fs.mkdir(workspace, { recursive: true });
@@ -102,6 +156,8 @@ describe("gemini execute", { timeout: 20_000 }, () => {
     await fs.writeFile(operatorSkillPath, "---\nname: operator-skill\n---\n", "utf8");
     await fs.writeFile(operatorExtensionPath, "{\"name\":\"operator-extension\"}\n", "utf8");
     await fs.writeFile(operatorHookPath, "{\"name\":\"operator-hook\"}\n", "utf8");
+    await createOperatorHomeSentinels(root);
+    await createLegacyManagedCredentialBridgeSentinels(root, managedGeminiHome);
     await fs.writeFile(
       operatorSettingsPath,
       "{\"mcpServers\":{\"operator\":{}},\"security\":{\"auth\":{\"selectedType\":\"oauth-personal\"}}}\n",
@@ -166,18 +222,10 @@ describe("gemini execute", { timeout: 20_000 }, () => {
 
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
       expectPreparedGitConfigCapture(capture);
-      const managedGeminiHome = path.join(
-        root,
-        ".rudder",
-        "instances",
-        "default",
-        "organizations",
-        "organization-1",
-        "gemini-home",
-      );
       expect(capture.home).toBe(root);
-      expect(capture.userProfile).toBe(process.env.USERPROFILE ?? root);
+      expect(capture.userProfile).toBe(root);
       expect(capture.geminiCliHome).toBe(managedGeminiHome);
+      await expectNoOperatorHomeSentinelsInManagedHome(managedGeminiHome);
       expect(capture.argv).toContain("--output-format");
       expect(capture.argv).toContain("stream-json");
       expect(capture.argv).toContain("--prompt");
@@ -417,6 +465,107 @@ describe("gemini execute", { timeout: 20_000 }, () => {
       } else {
         process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
       }
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes previously materialized Gemini skills when they are no longer selected", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rudder-gemini-prune-skill-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "gemini");
+    const capturePath = path.join(root, "capture.json");
+    const runtimeSkillsRoot = path.join(root, "runtime-skills");
+    const managedSkillsHome = path.join(
+      root,
+      ".rudder",
+      "instances",
+      "default",
+      "organizations",
+      "organization-1",
+      "gemini-home",
+      ".gemini",
+      "skills",
+    );
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeGeminiCommand(commandPath);
+
+    const asciiHeartDir = await createSkillDir(runtimeSkillsRoot, "ascii-heart");
+    await fs.mkdir(managedSkillsHome, { recursive: true });
+    await fs.symlink(asciiHeartDir, path.join(managedSkillsHome, "ascii-heart"));
+
+    const previousHome = process.env.HOME;
+    const previousOperatorHome = process.env.RUDDER_OPERATOR_HOME;
+    const previousRudderHome = process.env.RUDDER_HOME;
+    const previousInstanceId = process.env.RUDDER_INSTANCE_ID;
+    const previousLocalEnv = process.env.RUDDER_LOCAL_ENV;
+    process.env.HOME = root;
+    process.env.RUDDER_OPERATOR_HOME = root;
+    process.env.RUDDER_HOME = path.join(root, ".rudder");
+    process.env.RUDDER_INSTANCE_ID = "default";
+    delete process.env.RUDDER_LOCAL_ENV;
+
+    let loadedSkills: unknown[] = [{ key: "before" }];
+
+    try {
+      const result = await execute({
+        runId: "run-gemini-prune-skill",
+        agent: {
+          id: "agent-1",
+          orgId: "organization-1",
+          name: "Gemini Coder",
+          agentRuntimeType: "gemini_local",
+          agentRuntimeConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "gemini-2.5-pro",
+          env: {
+            ...clearInheritedGitIdentityEnv,
+            RUDDER_TEST_CAPTURE_PATH: capturePath,
+          },
+          rudderRuntimeSkills: [
+            {
+              name: "ascii-heart",
+              source: asciiHeartDir,
+            },
+          ],
+          rudderSkillSync: {
+            desiredSkills: [],
+          },
+          promptTemplate: "Follow the rudder heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+        onMeta: async (meta) => {
+          loadedSkills = meta.loadedSkills ?? [];
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      await expect(fs.lstat(path.join(managedSkillsHome, "ascii-heart"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(loadedSkills).toEqual([]);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousOperatorHome === undefined) delete process.env.RUDDER_OPERATOR_HOME;
+      else process.env.RUDDER_OPERATOR_HOME = previousOperatorHome;
+      if (previousRudderHome === undefined) delete process.env.RUDDER_HOME;
+      else process.env.RUDDER_HOME = previousRudderHome;
+      if (previousInstanceId === undefined) delete process.env.RUDDER_INSTANCE_ID;
+      else process.env.RUDDER_INSTANCE_ID = previousInstanceId;
+      if (previousLocalEnv === undefined) delete process.env.RUDDER_LOCAL_ENV;
+      else process.env.RUDDER_LOCAL_ENV = previousLocalEnv;
       await fs.rm(root, { recursive: true, force: true });
     }
   });

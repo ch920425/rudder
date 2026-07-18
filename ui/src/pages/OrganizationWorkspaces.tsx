@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuRadioGroup,
@@ -47,6 +48,7 @@ import {
   ExternalLink,
   FileCode2,
   FilePlus2,
+  Files,
   FileText,
   Folder,
   FolderOpen,
@@ -134,7 +136,7 @@ const SKILL_INSTALL_CHAT_PREFILL = [
   "",
   "After importing, verify it appears in Library / skills and explain whether it is editable or read-only.",
 ].join("\n");
-const WORKSPACE_MARKDOWN_FILE_EXTENSIONS = new Set([".md", ".markdown", ".mdown"]);
+const WORKSPACE_MARKDOWN_FILE_EXTENSIONS = new Set([".md", ".markdown", ".mdown", ".mdx"]);
 const WORKSPACE_TEXT_DOCUMENT_FILE_EXTENSIONS = new Set([".md", ".markdown", ".mdown", ".mdx", ".txt", ".text"]);
 const WORKSPACE_TEXT_IMPORT_FILE_EXTENSIONS = new Set([
   ...WORKSPACE_TEXT_DOCUMENT_FILE_EXTENSIONS,
@@ -890,6 +892,10 @@ function canMoveWorkspaceEntry(entry: Pick<OrganizationWorkspaceFileEntry, "path
     && !isProtectedOrganizationSkillsEntryPath(entry.path);
 }
 
+function canCopyWorkspaceEntry(entry: Pick<OrganizationWorkspaceFileEntry, "path">) {
+  return canMoveWorkspaceEntry(entry);
+}
+
 function canRenameWorkspaceEntry(entry: Pick<OrganizationWorkspaceFileEntry, "path">) {
   return !isProtectedAgentWorkspaceContainerPath(entry.path)
     && !isProtectedAgentInstructionsEntryPath(entry.path)
@@ -1296,6 +1302,7 @@ function DirectoryChildren({
   onOpenEntry,
   onOpenEntryTarget,
   onStartCreateEntry,
+  onCopyEntry,
   onStartRename,
   onStartDelete,
   onMoveEntry,
@@ -1331,6 +1338,7 @@ function DirectoryChildren({
   onOpenEntry?: (entry: OrganizationWorkspaceFileEntry) => void;
   onOpenEntryTarget?: (entry: OrganizationWorkspaceFileEntry, target: DesktopWorkspaceLaunchTarget) => void;
   onStartCreateEntry: (entry: OrganizationWorkspaceFileEntry, kind: "file" | "folder") => void;
+  onCopyEntry: (entry: OrganizationWorkspaceFileEntry) => void;
   onStartRename: (entry: OrganizationWorkspaceFileEntry) => void;
   onStartDelete: (entry: OrganizationWorkspaceFileEntry) => void;
   onMoveEntry: (entry: Pick<OrganizationWorkspaceFileEntry, "path" | "isDirectory">, destinationDirectoryPath: string) => void;
@@ -1384,6 +1392,7 @@ function DirectoryChildren({
           onOpenEntry={onOpenEntry}
           onOpenEntryTarget={onOpenEntryTarget}
           onStartCreateEntry={onStartCreateEntry}
+          onCopyEntry={onCopyEntry}
           onStartRename={onStartRename}
           onStartDelete={onStartDelete}
           onMoveEntry={onMoveEntry}
@@ -1425,6 +1434,7 @@ function WorkspaceTreeNode({
   onOpenEntry,
   onOpenEntryTarget,
   onStartCreateEntry,
+  onCopyEntry,
   onStartRename,
   onStartDelete,
   onMoveEntry,
@@ -1460,6 +1470,7 @@ function WorkspaceTreeNode({
   onOpenEntry?: (entry: OrganizationWorkspaceFileEntry) => void;
   onOpenEntryTarget?: (entry: OrganizationWorkspaceFileEntry, target: DesktopWorkspaceLaunchTarget) => void;
   onStartCreateEntry: (entry: OrganizationWorkspaceFileEntry, kind: "file" | "folder") => void;
+  onCopyEntry: (entry: OrganizationWorkspaceFileEntry) => void;
   onStartRename: (entry: OrganizationWorkspaceFileEntry) => void;
   onStartDelete: (entry: OrganizationWorkspaceFileEntry) => void;
   onMoveEntry: (entry: Pick<OrganizationWorkspaceFileEntry, "path" | "isDirectory">, destinationDirectoryPath: string) => void;
@@ -1489,6 +1500,7 @@ function WorkspaceTreeNode({
   const isProtectedContainer = isProtectedAgentWorkspaceContainerPath(entry.path);
   const projectResourceGroup = projectResourceGroupsByLibraryPath.get(entry.path) ?? null;
   const canCreateInsideDirectory = !isVirtualSkillEntry && entry.isDirectory && canCreateInsideWorkspaceDirectory(entry.path);
+  const canCopyEntry = !isVirtualSkillEntry && canCopyWorkspaceEntry(entry);
   const canMoveEntry = !isVirtualSkillEntry && canMoveWorkspaceEntry(entry);
   const canRenameEntry = !isVirtualSkillEntry && canRenameWorkspaceEntry(entry);
   const canDeleteEntry = !isVirtualSkillEntry && canDeleteWorkspaceEntry(entry);
@@ -1681,7 +1693,13 @@ function WorkspaceTreeNode({
                 </DropdownMenuItem>
               </>
             ) : null}
-            {canRenameEntry || canDeleteEntry ? <DropdownMenuSeparator /> : null}
+            {canCopyEntry || canRenameEntry || canDeleteEntry ? <DropdownMenuSeparator /> : null}
+            {canCopyEntry ? (
+              <DropdownMenuItem onSelect={() => onCopyEntry(entry)}>
+                <Files className="h-3.5 w-3.5" />
+                Create copy
+              </DropdownMenuItem>
+            ) : null}
             {canRenameEntry ? (
               <DropdownMenuItem onSelect={() => onStartRename(entry)}>
                 <Pencil className="h-3.5 w-3.5" />
@@ -1845,6 +1863,7 @@ function WorkspaceTreeNode({
               onOpenEntry={onOpenEntry}
               onOpenEntryTarget={onOpenEntryTarget}
               onStartCreateEntry={onStartCreateEntry}
+              onCopyEntry={onCopyEntry}
               onStartRename={onStartRename}
               onStartDelete={onStartDelete}
               onMoveEntry={onMoveEntry}
@@ -3279,6 +3298,31 @@ export function OrganizationWorkspaceFilesSidebar({ onCollapseSidebar }: { onCol
     },
   });
 
+  const copyWorkspaceEntry = useMutation({
+    mutationFn: (entry: OrganizationWorkspaceFileEntry) =>
+      organizationsApi.copyWorkspaceEntry(viewedOrganizationId!, entry.path),
+    onSuccess: (result) => {
+      void invalidateWorkspaceBrowser();
+      if (!result.isDirectory) {
+        setActiveEntryPath(result.path);
+        updateSelectedPath(searchParams, setSearchParams, result.path);
+      } else {
+        setActiveEntryPath(result.path);
+      }
+      pushToast({
+        title: "Workspace entry copied",
+        body: result.previousPath ? `${result.previousPath} -> ${result.path}` : result.path,
+        tone: "success",
+      });
+    },
+    onError: (error) => {
+      pushToast({
+        title: error instanceof Error ? error.message : "Failed to copy workspace entry",
+        tone: "error",
+      });
+    },
+  });
+
   const deleteWorkspaceEntry = useMutation({
     mutationFn: (entry: OrganizationWorkspaceFileEntry) =>
       organizationsApi.deleteWorkspaceEntry(viewedOrganizationId!, entry.path),
@@ -3513,6 +3557,11 @@ export function OrganizationWorkspaceFilesSidebar({ onCollapseSidebar }: { onCol
     setDeleteTarget(entry);
   }
 
+  function handleCopyEntry(entry: OrganizationWorkspaceFileEntry) {
+    if (!canCopyWorkspaceEntry(entry)) return;
+    copyWorkspaceEntry.mutate(entry);
+  }
+
   function handleMoveEntry(
     entry: Pick<OrganizationWorkspaceFileEntry, "path" | "isDirectory">,
     destinationDirectoryPath: string,
@@ -3712,6 +3761,7 @@ export function OrganizationWorkspaceFilesSidebar({ onCollapseSidebar }: { onCol
                         void handleOpenEntryTarget(entryToOpen, target);
                       }}
                       onStartCreateEntry={handleStartCreateEntry}
+                      onCopyEntry={handleCopyEntry}
                       onStartRename={handleStartRename}
                       onStartDelete={handleStartDelete}
                       onMoveEntry={handleMoveEntry}
@@ -3949,6 +3999,8 @@ export function OrganizationWorkspaceBrowser({
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(initialSafeSelectedFilePath);
   const [htmlFileMode, setHtmlFileMode] = useState<"preview" | "source">("preview");
   const [csvFileMode, setCsvFileMode] = useState<"table" | "source">("table");
+  const [showHiddenMarkdownSections, setShowHiddenMarkdownSections] = useState(false);
+  const [markdownOutlineCollapsed, setMarkdownOutlineCollapsed] = useState(false);
   const [openFilePaths, setOpenFilePaths] = useState<string[]>(
     () => normalizeWorkspaceOpenFilePaths([...initialOpenFileTabState.openFilePaths, initialSafeSelectedFilePath])
       .filter((filePath) => !isLegacyAgentHeartbeatInstructionPath(filePath)),
@@ -4730,6 +4782,35 @@ export function OrganizationWorkspaceBrowser({
     },
   });
 
+  const copyWorkspaceEntry = useMutation({
+    mutationFn: (entry: OrganizationWorkspaceFileEntry) => {
+      flushCurrentDraft();
+      return organizationsApi.copyWorkspaceEntry(viewedOrganizationId!, entry.path);
+    },
+    onSuccess: (result) => {
+      if (!viewedOrganizationId) return;
+      void invalidateWorkspaceBrowser();
+      setActiveEntryPath(result.path);
+      if (!result.isDirectory) {
+        setSelectedFilePath(result.path);
+        openWorkspaceFileTab(result.path);
+        setDraftFilePath(null);
+        updateSelectedPath(searchParams, setSearchParams, result.path);
+      }
+      pushToast({
+        title: "Workspace entry copied",
+        body: result.previousPath ? `${result.previousPath} -> ${result.path}` : result.path,
+        tone: "success",
+      });
+    },
+    onError: (error) => {
+      pushToast({
+        title: error instanceof Error ? error.message : "Failed to copy workspace entry",
+        tone: "error",
+      });
+    },
+  });
+
   const createWorkspaceEntry = useMutation({
     mutationFn: async (payload: {
       parent: OrganizationWorkspaceFileEntry;
@@ -4916,6 +4997,11 @@ export function OrganizationWorkspaceBrowser({
     setCreateTarget({ parent: workspaceRootEntry, kind });
     setCreateDraft(kind === "file" ? "untitled.md" : "new-folder");
   }, [flushCurrentDraft, workspaceRootEntry]);
+
+  const handleCopyEntry = useCallback((entry: OrganizationWorkspaceFileEntry) => {
+    if (!canCopyWorkspaceEntry(entry)) return;
+    copyWorkspaceEntry.mutate(entry);
+  }, [copyWorkspaceEntry]);
 
   const handleOpenWorkspaceTarget = useCallback(async (
     rootPath: string,
@@ -5255,9 +5341,17 @@ export function OrganizationWorkspaceBrowser({
   const selectedHtmlPreviewSrcDoc = selectedFileCanRenderHtml
     ? buildWorkspaceHtmlPreviewSrcDoc(selectedEditorContent)
     : "";
-  const selectedMarkdownOutline = selectedFileUsesMarkdownEditor
-    ? extractDocumentOutline(selectedMarkdownParts.body)
+  const selectedMarkdownOutlineWithHidden = selectedFileUsesMarkdownEditor
+    ? extractDocumentOutline(selectedMarkdownParts.body, { includeHidden: true })
     : [];
+  const selectedMarkdownHasHiddenOutlineItems = selectedMarkdownOutlineWithHidden.some((item) => item.hidden);
+  const selectedMarkdownOutline = selectedFileUsesMarkdownEditor
+    ? showHiddenMarkdownSections
+      ? selectedMarkdownOutlineWithHidden
+      : selectedMarkdownOutlineWithHidden.filter((item) => !item.hidden)
+    : [];
+  const showSelectedMarkdownOutlinePanel = selectedMarkdownOutline.length > 0 || selectedMarkdownHasHiddenOutlineItems;
+  const renderSelectedMarkdownOutlinePanel = showSelectedMarkdownOutlinePanel && !markdownOutlineCollapsed;
   const selectedDirectoryPath = !selectedFilePath && !selectedProjectResource
     ? requestedDirectoryPath
     : null;
@@ -5826,6 +5920,7 @@ export function OrganizationWorkspaceBrowser({
                             void handleOpenEntryTarget(entryToOpen, target);
                           }}
                           onStartCreateEntry={handleStartCreateEntry}
+                          onCopyEntry={handleCopyEntry}
                           onStartRename={handleStartRename}
                           onStartDelete={handleStartDelete}
                           onMoveEntry={handleMoveEntry}
@@ -5939,51 +6034,82 @@ export function OrganizationWorkspaceBrowser({
             {visibleWorkspaceBreadcrumbPath !== null ? (
               <div
                 data-testid="org-workspaces-path-breadcrumb"
-                className="flex h-[var(--rudder-doc-editor-breadcrumb-height)] shrink-0 items-center gap-1 overflow-hidden border-x border-b border-[color:var(--border-base)] bg-[color:var(--surface-elevated)] px-3 text-sm text-muted-foreground"
+                className="flex h-[var(--rudder-doc-editor-breadcrumb-height)] shrink-0 items-center justify-between gap-3 overflow-hidden border-x border-[color:var(--border-base)] bg-[color:var(--surface-elevated)] px-3 text-sm text-muted-foreground"
                 aria-label="File path"
               >
-                {applyOrganizationSkillBreadcrumbLabels(
-                  workspacePathBreadcrumb(
-                    visibleWorkspaceBreadcrumbPath,
-                    agentWorkspaceEntryByName,
-                    visibleWorkspaceBreadcrumbKind,
-                    libraryCopy("library", locale),
-                  ),
-                  selectedVirtualOrganizationSkill,
-                ).map((part, index, parts) => {
-                  const isLast = index === parts.length - 1;
-                  return (
-                    <div key={`${part.path}:${index}`} className="flex min-w-0 items-center gap-1.5">
-                      {index > 0 ? <span className="shrink-0 text-muted-foreground/45">/</span> : null}
+                <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+                  {applyOrganizationSkillBreadcrumbLabels(
+                    workspacePathBreadcrumb(
+                      visibleWorkspaceBreadcrumbPath,
+                      agentWorkspaceEntryByName,
+                      visibleWorkspaceBreadcrumbKind,
+                      libraryCopy("library", locale),
+                    ),
+                    selectedVirtualOrganizationSkill,
+                  ).map((part, index, parts) => {
+                    const isLast = index === parts.length - 1;
+                    return (
+                      <div key={`${part.path}:${index}`} className="flex min-w-0 items-center gap-1.5">
+                        {index > 0 ? <span className="shrink-0 text-muted-foreground/45">/</span> : null}
+                        <button
+                          type="button"
+                          className={cn(
+                            "inline-flex min-w-0 rounded-[4px] px-1 py-0.5 text-left font-medium transition-colors hover:bg-[color:var(--surface-active)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                            isLast ? "text-foreground" : "text-muted-foreground",
+                          )}
+                          title={part.path}
+                          onClick={() => {
+                            if (part.isFile) {
+                              if (requestedSkillId && requestedSkillFilePath) {
+                                handleSelectSkillFile(requestedSkillId, requestedSkillFilePath, part.path);
+                              } else {
+                                handleSelectFile(part.path);
+                              }
+                            } else if (part.path) {
+                              setActiveEntryPath(part.path);
+                              focusWorkspaceTreeEntry(part.path);
+                              updateSelectedDirectory(searchParams, setSearchParams, part.path);
+                            } else {
+                              setActiveEntryPath(null);
+                              updateSelectedDirectory(searchParams, setSearchParams, null);
+                            }
+                          }}
+                        >
+                          <span className="truncate">{part.label}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                {selectedFileUsesMarkdownEditor ? (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
                       <button
                         type="button"
-                        className={cn(
-                          "inline-flex min-w-0 rounded-[4px] px-1 py-0.5 text-left font-medium transition-colors hover:bg-[color:var(--surface-active)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                          isLast ? "text-foreground" : "text-muted-foreground",
-                        )}
-                        title={part.path}
-                        onClick={() => {
-                          if (part.isFile) {
-                            if (requestedSkillId && requestedSkillFilePath) {
-                              handleSelectSkillFile(requestedSkillId, requestedSkillFilePath, part.path);
-                            } else {
-                              handleSelectFile(part.path);
-                            }
-                          } else if (part.path) {
-                            setActiveEntryPath(part.path);
-                            focusWorkspaceTreeEntry(part.path);
-                            updateSelectedDirectory(searchParams, setSearchParams, part.path);
-                          } else {
-                            setActiveEntryPath(null);
-                            updateSelectedDirectory(searchParams, setSearchParams, null);
-                          }
-                        }}
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                        aria-label="Document options"
                       >
-                        <span className="truncate">{part.label}</span>
+                        <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
                       </button>
-                    </div>
-                  );
-                })}
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-48">
+                      <DropdownMenuItem
+                        disabled={!showSelectedMarkdownOutlinePanel}
+                        onSelect={() => setMarkdownOutlineCollapsed((collapsed) => !collapsed)}
+                      >
+                        {markdownOutlineCollapsed ? "Show sections" : "Hide sections"}
+                      </DropdownMenuItem>
+                      {selectedMarkdownHasHiddenOutlineItems ? (
+                        <DropdownMenuCheckboxItem
+                          checked={showHiddenMarkdownSections}
+                          onCheckedChange={(checked) => setShowHiddenMarkdownSections(checked === true)}
+                        >
+                          Show hidden sections
+                        </DropdownMenuCheckboxItem>
+                      ) : null}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                ) : null}
               </div>
             ) : null}
             <div
@@ -6169,7 +6295,7 @@ export function OrganizationWorkspaceBrowser({
                       <div
                         className={cn(
                           "mx-auto min-h-full w-full px-8 py-8",
-                          selectedMarkdownOutline.length > 0
+                          renderSelectedMarkdownOutlinePanel
                             ? "max-w-[1180px] xl:grid xl:grid-cols-[minmax(0,880px)_220px] xl:gap-8"
                             : "max-w-[880px]",
                         )}
@@ -6214,28 +6340,41 @@ export function OrganizationWorkspaceBrowser({
                             contentClassName="rudder-library-document-editor min-h-[420px] text-[15px] leading-7 text-foreground"
                           />
                         </div>
-                        {selectedMarkdownOutline.length > 0 ? (
+                        {renderSelectedMarkdownOutlinePanel ? (
                           <aside
                             aria-label="Document sections"
                             data-testid="org-workspaces-document-outline"
                             className="hidden min-w-0 xl:block"
                           >
                             <div className="sticky top-6 border-l border-border/60 py-1 pl-4">
-                              <div className="mb-2 text-xs font-medium text-muted-foreground">Sections</div>
-                              <nav className="space-y-0.5">
-                                {selectedMarkdownOutline.map((item) => (
-                                  <button
-                                    key={item.id}
-                                    type="button"
-                                    className="block w-full truncate rounded px-2 py-1 text-left text-xs leading-5 text-muted-foreground hover:bg-accent/50 hover:text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-                                    style={{ paddingLeft: `${8 + Math.max(0, item.level - 1) * 10}px` }}
-                                    title={item.title}
-                                    onClick={() => scrollToSelectedMarkdownOutlineItem(item)}
-                                  >
-                                    {item.title}
-                                  </button>
-                                ))}
-                              </nav>
+                              <div className="mb-2 flex items-center justify-between gap-2">
+                                <div className="text-xs font-medium text-muted-foreground">Sections</div>
+                              </div>
+                              {selectedMarkdownOutline.length > 0 ? (
+                                <nav className="space-y-0.5">
+                                  {selectedMarkdownOutline.map((item) => (
+                                    <button
+                                      key={item.id}
+                                      type="button"
+                                      className="flex w-full min-w-0 items-center gap-1 rounded px-2 py-1 text-left text-xs leading-5 text-muted-foreground hover:bg-accent/50 hover:text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                                      style={{ paddingLeft: `${8 + Math.max(0, item.level - 1) * 10}px` }}
+                                      title={item.title}
+                                      onClick={() => scrollToSelectedMarkdownOutlineItem(item)}
+                                    >
+                                      <span className="min-w-0 flex-1 truncate">{item.title}</span>
+                                      {item.hidden ? (
+                                        <span className="shrink-0 rounded-[3px] bg-muted px-1 py-0 text-[10px] leading-4 text-muted-foreground">
+                                          Hidden
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                  ))}
+                                </nav>
+                              ) : (
+                                <div className="px-2 py-1 text-xs leading-5 text-muted-foreground">
+                                  Hidden sections are off.
+                                </div>
+                              )}
                             </div>
                           </aside>
                         ) : null}

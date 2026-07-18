@@ -1,4 +1,10 @@
-import { inferOpenAiCompatibleBiller, type AgentRuntimeExecutionContext, type AgentRuntimeExecutionResult } from "@rudderhq/agent-runtime-utils";
+import {
+  RUDDER_MCP_MANAGED_ENV_KEYS,
+  inferOpenAiCompatibleBiller,
+  rudderMcpRuntimeMetadata,
+  type AgentRuntimeExecutionContext,
+  type AgentRuntimeExecutionResult,
+} from "@rudderhq/agent-runtime-utils";
 import { applyGitCredentialHelperPolicyEnv, applyGitIdentityPreparationEnv, ensureGitIdentityFileConfig } from "@rudderhq/agent-runtime-utils/git-identity";
 import {
   asNumber,
@@ -7,7 +13,6 @@ import {
   buildRudderEnv,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
-  ensureLocalCliCredentialShimsInPath,
   ensurePathInEnv,
   ensureRudderCliInPath,
   ensureRudderSkillSymlink,
@@ -16,22 +21,27 @@ import {
   parseJson,
   parseObject,
   prepareAgentInstructionRuntimeContext,
+  pruneLegacyLocalCliCredentialHomeEntries,
   readRudderRuntimeSkillEntries,
   redactEnvForLogs,
-  removeMaintainerOnlySkillSymlinks,
+  removeUnselectedRudderSkillSymlinks,
   renderTemplate,
   resolveLocalOperatorHome,
   resolveRudderDesiredSkillNames,
   runChildProcess,
   selectPromptTemplate,
   shouldIncludeRuntimeHeartbeatInstructions,
-  syncLocalCliCredentialHomeEntries,
 } from "@rudderhq/agent-runtime-utils/server-utils";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensurePiModelConfiguredAndAvailable } from "./models.js";
+import {
+  ensurePiOpenCodeAnonymousModelsConfig,
+  parsePiModelId,
+  parsePiModelProvider,
+} from "./opencode-anonymous-config.js";
 import { isPiUnknownSessionError, parsePiJsonl } from "./parse.js";
 import { resolveManagedPiHomeDir } from "./skills.js";
 
@@ -41,10 +51,13 @@ const MAX_PI_RESULT_STDOUT_BYTES = 64 * 1024;
 const PI_PROTECTED_ENV_KEYS = new Set([
   "AGENT_HOME",
   "HOME",
+  ...RUDDER_MCP_MANAGED_ENV_KEYS,
   "RUDDER_AGENT_ROOT",
   "RUDDER_OPERATOR_HOME",
   "USERPROFILE",
 ]);
+const PI_AUTH_REQUIRED_RE =
+  /(?:auth(?:entication)?\s+required|api[-_\s]*key|invalid\s*api[-_\s]*key|x[-_\s]*api[-_\s]*key|not\s+logged\s+in|free\s+usage\s+exceeded|membership\s+benefits|membership\s+is\s+active|\b401\b.*status\s+code|\b401\b.*unauthorized)/i;
 
 function firstNonEmptyLine(text: string): string {
   return (
@@ -53,6 +66,10 @@ function firstNonEmptyLine(text: string): string {
       .map((line) => line.trim())
       .find(Boolean) ?? ""
   );
+}
+
+function isPiAuthRequiredEvidence(...parts: Array<string | null | undefined>): boolean {
+  return PI_AUTH_REQUIRED_RE.test(parts.filter(Boolean).join("\n"));
 }
 
 function truncateText(value: string, maxChars = MAX_PI_LOG_TEXT_CHARS): string {
@@ -204,20 +221,6 @@ function sanitizePiStdout(stdout: string): string {
   return `${sanitized.slice(0, MAX_PI_RESULT_STDOUT_BYTES)}\n[rudder] Pi stdout sanitized and truncated for persistence.`;
 }
 
-function parseModelProvider(model: string | null): string | null {
-  if (!model) return null;
-  const trimmed = model.trim();
-  if (!trimmed.includes("/")) return null;
-  return trimmed.slice(0, trimmed.indexOf("/")).trim() || null;
-}
-
-function parseModelId(model: string | null): string | null {
-  if (!model) return null;
-  const trimmed = model.trim();
-  if (!trimmed.includes("/")) return trimmed || null;
-  return trimmed.slice(trimmed.indexOf("/") + 1).trim() || null;
-}
-
 function nonEmpty(value: string | undefined): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
@@ -262,6 +265,24 @@ function resolvePiSkillsDir(homeDir: string): string {
   return path.join(resolvePiRoot(homeDir), "agent", "skills");
 }
 
+function renderPiRudderSkillBoundaryPrompt(
+  loadedSkills: Array<{ key: string; runtimeName?: string | null; name?: string | null }>,
+): string {
+  const skillLines = loadedSkills.length > 0
+    ? loadedSkills.map((entry) => `- ${entry.runtimeName ?? entry.key}`)
+    : ["- None. No optional Rudder skills are enabled for this run."];
+
+  return [
+    "# Enabled Rudder Skills",
+    "",
+    "Rudder is the source of truth for runtime skill enablement.",
+    "Only skills listed in this section are enabled by Rudder for this run. Pi built-in/provider-native skills, operator-home skills, project skills, host-global skills, bundled skills, vendor-default skills, and the current Pi client session may expose other capabilities, but they are not Rudder-enabled skills and must not be described as this agent's Rudder skills unless listed here.",
+    "When the user asks what skills are enabled, loaded, available, or what skills you have in Rudder, answer with only the runtime skill names listed in this section. Use a plain newline-separated list. Do not use prose, bullets, Markdown, code spans, explanations, prefixes, or suffixes. If exactly one skill is listed, answer exactly that runtime skill name and nothing else. Do not list, summarize, or explain provider-native Pi skills, operator-home skills, project skills, host-global skills, bundled skills, vendor-default skills, or current-session capabilities in that answer.",
+    "",
+    ...skillLines,
+  ].join("\n");
+}
+
 async function syncPiSharedHomeEntries(sourceHome: string, targetHome: string) {
   const sourcePiDir = resolvePiRoot(sourceHome);
   const targetPiDir = resolvePiRoot(targetHome);
@@ -292,22 +313,24 @@ async function syncPiSharedHomeEntries(sourceHome: string, targetHome: string) {
 
 async function prepareManagedPiHome(
   env: NodeJS.ProcessEnv,
+  operatorHome: string,
   onLog: AgentRuntimeExecutionContext["onLog"],
   orgId: string,
 ): Promise<string> {
-  const sourceHome = resolveSharedPiHomeDir(env);
+  const sourceHome = path.resolve(operatorHome);
   const targetHome = resolveManagedPiHomeDir({ env }, orgId);
   if (targetHome === sourceHome) return targetHome;
 
   await fs.mkdir(resolvePiSkillsDir(targetHome), { recursive: true });
   await fs.mkdir(resolvePiSessionsDir(targetHome), { recursive: true });
+  await pruneLegacyLocalCliCredentialHomeEntries({ targetHome, onLog });
   if (await pathExists(resolvePiRoot(sourceHome))) {
     await syncPiSharedHomeEntries(sourceHome, targetHome);
   }
 
   await onLog(
     "stdout",
-    `[rudder] Using Rudder-managed Pi home "${targetHome}" (seeded from "${sourceHome}").\n`,
+    `[rudder] Using adapter-managed Pi runtime state "${targetHome}" with operator HOME "${sourceHome}".\n`,
   );
   return targetHome;
 }
@@ -320,11 +343,11 @@ async function ensurePiSkillsInjected(
 ) {
   const desiredSet = new Set(desiredSkillNames ?? skillsEntries.map((entry) => entry.key));
   const selectedEntries = skillsEntries.filter((entry) => desiredSet.has(entry.key));
-  if (selectedEntries.length === 0) return;
   await fs.mkdir(skillsDir, { recursive: true });
-  const removedSkills = await removeMaintainerOnlySkillSymlinks(
+  const removedSkills = await removeUnselectedRudderSkillSymlinks(
     skillsDir,
     selectedEntries.map((entry) => entry.runtimeName),
+    skillsEntries.map((entry) => entry.source),
   );
   for (const skillName of removedSkills) {
     await onLog(
@@ -378,8 +401,8 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
   const thinking = asString(config.thinking, "").trim();
 
   // Parse model into provider and model id
-  const provider = parseModelProvider(model);
-  const modelId = parseModelId(model);
+  const provider = parsePiModelProvider(model);
+  const modelId = parsePiModelId(model);
 
   const workspaceContext = parseObject(context.rudderWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
@@ -415,8 +438,7 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     ...process.env,
   };
   const operatorHome = resolveLocalOperatorHome(sourceEnv);
-  const managedHome = await prepareManagedPiHome({ ...sourceEnv, ...envConfigStrings }, onLog, agent.orgId);
-  await syncLocalCliCredentialHomeEntries({ sourceHome: operatorHome, targetHome: managedHome, onLog });
+  const managedHome = await prepareManagedPiHome({ ...sourceEnv, ...envConfigStrings }, operatorHome, onLog, agent.orgId);
   const preparedGitIdentity = await ensureGitIdentityFileConfig({
     cwd,
     home: managedHome,
@@ -439,14 +461,13 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     name: entry.name ?? null,
     description: entry.description ?? null,
   }));
+  const skillBoundaryPrompt = renderPiRudderSkillBoundaryPrompt(loadedSkills);
   await ensurePiSkillsInjected(onLog, piSkillEntries, skillsDir, desiredPiSkillNames);
 
   // Build environment
-  const hasExplicitApiKey =
-    typeof envConfig.RUDDER_API_KEY === "string" && envConfig.RUDDER_API_KEY.trim().length > 0;
   const env: Record<string, string> = { ...buildRudderEnv(agent) };
   env.HOME = operatorHome;
-  env.USERPROFILE = process.env.USERPROFILE ?? operatorHome;
+  env.USERPROFILE = operatorHome;
   env.PI_CODING_AGENT_DIR = path.join(managedHome, ".pi", "agent");
   env.PI_CODING_AGENT_SESSION_DIR = sessionsDir;
   env.RUDDER_RUN_ID = runId;
@@ -504,24 +525,25 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     if (typeof value === "string") env[key] = value;
   }
   env.HOME = operatorHome;
-  env.USERPROFILE = process.env.USERPROFILE ?? operatorHome;
+  env.USERPROFILE = operatorHome;
   env.PI_CODING_AGENT_DIR = path.join(managedHome, ".pi", "agent");
   env.PI_CODING_AGENT_SESSION_DIR = sessionsDir;
   env.RUDDER_OPERATOR_HOME = operatorHome;
-  if (!hasExplicitApiKey && authToken) {
-    env.RUDDER_API_KEY = authToken;
-  }
+  if (authToken) env.RUDDER_API_KEY = authToken;
   applyGitIdentityPreparationEnv(env, preparedGitIdentity);
   applyGitCredentialHelperPolicyEnv(env);
+  const piModelConfigNotes = await ensurePiOpenCodeAnonymousModelsConfig({
+    modelProvider: provider,
+    modelId,
+    piAgentDir: env.PI_CODING_AGENT_DIR,
+    sourceEnv,
+    runtimeEnv: env,
+    onLog,
+  });
   
   const runtimeEnv = Object.fromEntries(
-    Object.entries(await ensureLocalCliCredentialShimsInPath({
-      operatorHome,
-      targetHome: managedHome,
-      cwd,
-      env: ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, { ...process.env, ...env })),
-      onLog,
-    })).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    Object.entries(ensurePathInEnv(await ensureRudderCliInPath(__moduleDir, { ...process.env, ...env })))
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
   );
   await ensureCommandResolvable(command, cwd, runtimeEnv);
 
@@ -630,7 +652,10 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     wakeReason: context.wakeReason ?? null,
     wakeSource: context.wakeSource ?? null,
   };
-  const renderedSystemPromptExtension = renderTemplate(systemPromptExtension, templateData);
+  const renderedSystemPromptExtension = joinPromptSections([
+    renderTemplate(systemPromptExtension, templateData),
+    skillBoundaryPrompt,
+  ]);
   const renderedHeartbeatPrompt = renderTemplate(promptTemplate, templateData);
   const renderedBootstrapPrompt =
     !canResumeSession && bootstrapPromptTemplate.trim().length > 0
@@ -650,21 +675,26 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     systemPromptChars: renderedSystemPromptExtension.length,
     promptChars: userPrompt.length,
     ...loadedInstructions.metrics,
+    skillBoundaryPromptChars: skillBoundaryPrompt.length,
     bootstrapPromptChars: renderedBootstrapPrompt.length,
     sessionHandoffChars: sessionHandoffNote.length,
     heartbeatPromptChars: renderedHeartbeatPrompt.length,
   };
 
   const commandNotes = (() => {
+    const baseNotes = [
+      ...loadedInstructions.commandNotes,
+      ...piModelConfigNotes,
+    ];
     if (!resolvedInstructionsFilePath) {
       return [
-        ...loadedInstructions.commandNotes,
+        ...baseNotes,
         "Appended Rudder operating contract to system prompt.",
       ];
     }
-    if (loadedInstructions.readFailed) return loadedInstructions.commandNotes;
+    if (loadedInstructions.readFailed) return baseNotes;
     return [
-      ...loadedInstructions.commandNotes,
+      ...baseNotes,
       `Appended instructions + path directive to system prompt (relative references from ${instructionsFileDir}).`,
     ];
   })();
@@ -685,8 +715,9 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     args.push("--tools", "read,bash,edit,write,grep,find,ls");
     args.push("--session", sessionFile);
 
-    // Add Rudder skills directory so Pi can load the rudder skill
-    args.push("--skill", skillsDir);
+    // Disable Pi's default user/project skill discovery, then add only Rudder's
+    // selected managed skill directory for this run.
+    args.push("--no-skills", "--skill", skillsDir);
 
     if (extraArgs.length > 0) args.push(...extraArgs);
 
@@ -709,6 +740,10 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
         promptMetrics,
         loadedSkills,
         realizedSkills: loadedSkills,
+        rudderMcp: rudderMcpRuntimeMetadata({
+          available: false,
+          fallbackReason: "Pi CLI does not expose a supported MCP server configuration surface in this adapter.",
+        }),
         context,
       });
     }
@@ -788,12 +823,15 @@ export async function execute(ctx: AgentRuntimeExecutionContext): Promise<AgentR
     const parsedError = attempt.parsed.errors.find((message) => message.trim().length > 0)?.trim() ?? "";
     const fallbackErrorMessage = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;
     const hasSemanticError = parsedError.length > 0;
+    const failed = (rawExitCode ?? 0) !== 0 || hasSemanticError;
+    const authRequired = failed && isPiAuthRequiredEvidence(parsedError, attempt.proc.stderr);
 
     return {
       exitCode: rawExitCode,
       signal: attempt.proc.signal,
       timedOut: false,
       errorMessage: (rawExitCode ?? 0) === 0 && !hasSemanticError ? null : fallbackErrorMessage,
+      errorCode: authRequired ? "pi_auth_required" : null,
       usage: {
         inputTokens: attempt.parsed.usage.inputTokens,
         outputTokens: attempt.parsed.usage.outputTokens,

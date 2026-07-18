@@ -28,7 +28,7 @@ env:
   VERCEL_PROJECT_ID: prj_ppjxvoIGcoV3jGTeq8vBhzObXaJV
   VERCEL_SCOPE: zeelands-projects
   DOCS_PRODUCTION_DOMAIN: doc.rudder.zeeland.studio
-  DOCS_PRODUCTION_ALIASES: rudder-docs.vercel.app,rudder-docs-zeelands-projects.vercel.app,rudder-docs-zeeland-zeelands-projects.vercel.app
+  DOCS_PRODUCTION_ALIASES: rudder-docs.vercel.app,rudder-docs-zeelands-projects.vercel.app
 
 jobs:
   publish:
@@ -84,11 +84,11 @@ jobs:
 
       - name: Validate docs
         working-directory: docs
-        run: PUPPETEER_SKIP_DOWNLOAD=1 pnpm --package=node@20 --package=mint@latest dlx mint validate
+        run: PUPPETEER_SKIP_DOWNLOAD=1 npx -y mint@4.2.637 validate
 
       - name: Export docs
         working-directory: docs
-        run: pnpm --package=node@20 --package=mint@latest dlx mint export --output "$RUNNER_TEMP/rudder-docs.zip"
+        run: npx -y mint@4.2.637 export --output "$RUNNER_TEMP/rudder-docs.zip"
 
       - name: Unpack static export
         run: |
@@ -96,6 +96,32 @@ jobs:
           unzip -q "$RUNNER_TEMP/rudder-docs.zip" -d "$RUNNER_TEMP/rudder-docs-export"
           mkdir -p "$RUNNER_TEMP/rudder-docs-export/.vercel"
           printf '{"orgId":"%s","projectId":"%s"}\n' "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" > "$RUNNER_TEMP/rudder-docs-export/.vercel/project.json"
+          cat > "$RUNNER_TEMP/rudder-docs-export/vercel.json" <<'JSON'
+          {
+            "redirects": [
+              {
+                "source": "/home",
+                "destination": "/",
+                "permanent": true
+              },
+              {
+                "source": "/en",
+                "destination": "/",
+                "permanent": true
+              },
+              {
+                "source": "/en/:path*",
+                "destination": "/:path*",
+                "permanent": true
+              },
+              {
+                "source": "/manifest.json",
+                "destination": "/site.webmanifest",
+                "permanent": true
+              }
+            ]
+          }
+          JSON
 
       - name: Inject production analytics id
         env:
@@ -149,31 +175,32 @@ jobs:
             throw new Error("Missing or invalid RUDDER_GA_MEASUREMENT_ID in the Vercel production environment");
           }
 
-          let replacements = 0;
+          const analyticsFile = path.join(exportDir, "ga.js");
+          const source = fs.readFileSync(analyticsFile, "utf8");
+          if (!source.includes(placeholder)) {
+            throw new Error("GA measurement placeholder was not found in ga.js");
+          }
+          fs.writeFileSync(analyticsFile, source.split(placeholder).join(measurementId));
 
-          function walk(dir) {
+          function assertHtmlFlightPayloadsRemainUntouched(dir) {
             for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
               const filePath = path.join(dir, entry.name);
               if (entry.isDirectory()) {
-                walk(filePath);
+                assertHtmlFlightPayloadsRemainUntouched(filePath);
                 continue;
               }
-              const source = fs.readFileSync(filePath, "utf8");
-              if (!source.includes(placeholder)) {
+              if (!entry.name.endsWith(".html")) {
                 continue;
               }
-              fs.writeFileSync(filePath, source.split(placeholder).join(measurementId));
-              replacements += 1;
+              const html = fs.readFileSync(filePath, "utf8");
+              if (html.includes("self.__next_f.push") && !html.includes(placeholder)) {
+                throw new Error(`GA placeholder unexpectedly missing from HTML Flight payload: ${filePath}`);
+              }
             }
           }
+          assertHtmlFlightPayloadsRemainUntouched(exportDir);
 
-          walk(exportDir);
-
-          if (replacements === 0) {
-            throw new Error("GA measurement placeholder was not found in the Mintlify export");
-          }
-
-          console.log(`Injected analytics id into ${replacements} exported file(s).`);
+          console.log("Injected analytics id into ga.js.");
           NODE
 
       - name: Deploy to Vercel production

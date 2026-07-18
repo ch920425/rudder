@@ -36,7 +36,6 @@ export const AGENT_RUN_SCENES = [
   "chat",
   "automation",
   "review",
-  "manual",
   "heartbeat",
 ] as const;
 export type AgentRunScene = (typeof AGENT_RUN_SCENES)[number];
@@ -198,6 +197,98 @@ export type AgentIntegrationDropReason = (typeof AGENT_INTEGRATION_DROP_REASONS)
 export const AGENT_INTEGRATION_OUTBOUND_STATUSES = ["pending", "streaming", "final", "error"] as const;
 export type AgentIntegrationOutboundStatus = (typeof AGENT_INTEGRATION_OUTBOUND_STATUSES)[number];
 
+export const RUDDER_AGENT_V1_MCP_SERVER_NAME = "rudder-control-plane" as const;
+export const RUDDER_AGENT_V1_MCP_TOOL_NAMES = [
+  "rudder_agent_me",
+  "rudder_agent_inbox",
+  "rudder_agent_capabilities",
+  "rudder_agent_update",
+  "rudder_agent_skills_create",
+  "rudder_agent_skills_enable",
+  "rudder_agent_skills_sync",
+  "rudder_issue_get",
+  "rudder_issue_search",
+  "rudder_issue_context",
+  "rudder_issue_checkout",
+  "rudder_issue_comment",
+  "rudder_issue_comments_list",
+  "rudder_issue_comments_get",
+  "rudder_issue_update",
+  "rudder_issue_review",
+  "rudder_issue_commit",
+  "rudder_issue_done",
+  "rudder_issue_block",
+  "rudder_project_list",
+  "rudder_project_get",
+  "rudder_project_create",
+  "rudder_project_update",
+  "rudder_user_activity",
+  "rudder_library_file_list",
+  "rudder_library_file_get",
+  "rudder_library_file_ref",
+  "rudder_library_file_link",
+  "rudder_library_file_put",
+  "rudder_approval_get",
+  "rudder_approval_issues",
+  "rudder_approval_comment",
+  "rudder_skill_list",
+  "rudder_skill_get",
+  "rudder_skill_file",
+  "rudder_skill_import",
+  "rudder_skill_scan_local",
+  "rudder_skill_scan_projects",
+  "rudder_automation_list",
+  "rudder_automation_get",
+  "rudder_automation_runs",
+  "rudder_automation_triggers_list",
+  "rudder_automation_triggers_create",
+  "rudder_automation_triggers_update",
+  "rudder_automation_triggers_delete",
+  "rudder_automation_triggers_rotate_secret",
+  "rudder_automation_create",
+  "rudder_automation_update",
+  "rudder_automation_enable",
+  "rudder_automation_disable",
+  "rudder_automation_run",
+  "rudder_chat_list",
+  "rudder_chat_search",
+  "rudder_chat_get",
+  "rudder_chat_messages",
+  "rudder_chat_transcript",
+  "rudder_chat_read",
+  "rudder_chat_create",
+  "rudder_chat_send",
+  "rudder_chat_archive",
+  "rudder_runs_list",
+  "rudder_runs_by_skill",
+  "rudder_runs_get",
+  "rudder_runs_events",
+  "rudder_runs_log",
+  "rudder_runs_transcript",
+  "rudder_runs_errors",
+  "rudder_runs_cancel",
+  "rudder_runs_retry",
+] as const;
+export type RudderAgentV1McpToolName = (typeof RUDDER_AGENT_V1_MCP_TOOL_NAMES)[number];
+
+export const CUSTOM_INTEGRATION_KINDS = ["custom_api", "mcp_server"] as const;
+export type CustomIntegrationKind = (typeof CUSTOM_INTEGRATION_KINDS)[number];
+
+export const CUSTOM_INTEGRATION_SCOPES = ["organization", "agent"] as const;
+export type CustomIntegrationScope = (typeof CUSTOM_INTEGRATION_SCOPES)[number];
+
+export const CUSTOM_INTEGRATION_STATUSES = ["active", "disabled", "error", "revoked"] as const;
+export type CustomIntegrationStatus = (typeof CUSTOM_INTEGRATION_STATUSES)[number];
+
+export const CUSTOM_INTEGRATION_TOOL_STATUSES = ["active", "disabled", "error"] as const;
+export type CustomIntegrationToolStatus = (typeof CUSTOM_INTEGRATION_TOOL_STATUSES)[number];
+
+export const CUSTOM_INTEGRATION_BINDING_STATUSES = ["active", "revoked"] as const;
+export type CustomIntegrationBindingStatus = (typeof CUSTOM_INTEGRATION_BINDING_STATUSES)[number];
+
+export const CUSTOM_INTEGRATION_TOOL_CALL_STATUSES = ["success", "error", "blocked"] as const;
+export type CustomIntegrationToolCallStatus = (typeof CUSTOM_INTEGRATION_TOOL_CALL_STATUSES)[number];
+
 export const CALENDAR_SOURCE_TYPES = ["rudder_local", "google_calendar", "agent_work", "system"] as const;
 export type CalendarSourceType = (typeof CALENDAR_SOURCE_TYPES)[number];
 
@@ -221,6 +312,9 @@ export type CalendarSourceMode = (typeof CALENDAR_SOURCE_MODES)[number];
 
 export const CHAT_CONVERSATION_STATUSES = ["active", "resolved", "archived"] as const;
 export type ChatConversationStatus = (typeof CHAT_CONVERSATION_STATUSES)[number];
+
+export const CHAT_CONVERSATION_MUTABILITIES = ["native_chat", "external_bound_chat", "native_fork_from_external"] as const;
+export type ChatConversationMutability = (typeof CHAT_CONVERSATION_MUTABILITIES)[number];
 
 export const CHAT_ISSUE_CREATION_MODES = ["manual_approval", "auto_create"] as const;
 export type ChatIssueCreationMode = (typeof CHAT_ISSUE_CREATION_MODES)[number];
@@ -259,6 +353,11 @@ export const MESSENGER_SYSTEM_THREAD_KINDS = [
   "join-requests",
 ] as const;
 export type MessengerSystemThreadKind = (typeof MESSENGER_SYSTEM_THREAD_KINDS)[number];
+
+export const MESSENGER_FORK_GROUP_DEFAULT_ICON = "🌿" as const;
+export const MESSENGER_CUSTOM_GROUP_EMOJI_ICONS = [
+  MESSENGER_FORK_GROUP_DEFAULT_ICON,
+] as const;
 
 export const GOAL_LEVELS = ["organization", "team", "agent", "task"] as const;
 export type GoalLevel = (typeof GOAL_LEVELS)[number];

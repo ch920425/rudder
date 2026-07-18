@@ -39,6 +39,7 @@ import {
   resolveDesktopReleaseTag,
   resolveDesktopReleaseVersion,
   resolveDesktopShellAssetName,
+  runtimeSupportsDesktopShellAssets,
   selectChecksumAsset,
   selectChecksummedDesktopAssetCandidate,
   selectDesktopAsset,
@@ -60,9 +61,11 @@ import {
 import { runCli } from "../program.js";
 import {
   ensureRuntimeInstalled,
+  NPM_PUBLIC_REGISTRY_URL,
   pruneRuntimeCache,
   readRuntimeInstallMetadata,
   resolveRuntimeCacheDir,
+  resolveRuntimePostgresPayloadBinDir,
   RUNTIME_METADATA_FILE,
   type RuntimeInstallError,
 } from "../runtime/install.js";
@@ -94,6 +97,27 @@ function writeRuntimePackageSync(cacheDir: string, packageName: string, version 
   mkdirSync(packageDir, { recursive: true });
   writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ name: packageName, version }), "utf8");
   writeFileSync(path.join(packageDir, "index.js"), "", "utf8");
+}
+
+async function writeFakePostgresRuntime(root: string): Promise<string> {
+  const binDir = path.join(root, "pgsql", "bin");
+  await mkdir(binDir, { recursive: true });
+  await mkdir(path.join(root, "pgsql", "lib"), { recursive: true });
+  await mkdir(path.join(root, "pgsql", "share", "postgresql"), { recursive: true });
+  for (const binary of ["initdb", "pg_ctl"]) {
+    await writeFile(path.join(binDir, process.platform === "win32" ? `${binary}.exe` : binary), "", "utf8");
+  }
+  const postgresPath = path.join(binDir, process.platform === "win32" ? "postgres.exe" : "postgres");
+  await writeFile(
+    postgresPath,
+    process.platform === "win32" ? "@echo off\r\necho PostgreSQL 18.4\r\n" : "#!/bin/sh\necho 'PostgreSQL 18.4'\n",
+    "utf8",
+  );
+  await chmod(postgresPath, 0o755);
+  await writeFile(path.join(root, "pgsql", "lib", "libpq.5.dylib"), "runtime lib", "utf8");
+  await writeFile(path.join(root, "pgsql", "share", "postgresql", "postgres.bki"), "postgres template", "utf8");
+  await writeFile(path.join(root, "pgsql", "share", "postgresql", "postgres.description"), "postgres description", "utf8");
+  return binDir;
 }
 
 async function writeRuntimeCacheEntry(
@@ -409,6 +433,39 @@ describe("desktop start command helpers", () => {
       stdout.mockRestore();
       stderr.mockRestore();
     }
+  });
+
+  it("treats server-only start as a first-class path that skips Desktop installation", async () => {
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    let output = "";
+    try {
+      await expect(runCli([
+        process.execPath,
+        "rudder",
+        "start",
+        "--server-only",
+        "--target-version",
+        "0.3.1",
+        "--dry-run",
+        "--no-version-check",
+      ])).resolves.toBe(0);
+      output = [
+        ...stdout.mock.calls.map((call) => String(call[0])),
+        ...stderr.mock.calls.map((call) => String(call[0])),
+      ].join("");
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
+    }
+
+    expect(output).toContain("rudder start --server-only");
+    expect(output).toContain("Preparing Rudder runtime");
+    expect(output).toContain("Preparing persistent CLI");
+    expect(output).toContain("Server-only install");
+    expect(output).toContain("Desktop app installation was skipped");
+    expect(output).not.toContain("Installing desktop app");
+    expect(output).not.toContain("Would resolve, download, verify, install");
   });
 
   it("uses the explicit desktop target version before the legacy start version option", async () => {
@@ -751,6 +808,14 @@ describe("desktop start command helpers", () => {
     expect(isExactRuntimePackageSpec("0.3.1", "@rudderhq/server@0.3.1")).toBe(true);
     expect(isExactRuntimePackageSpec("0.3.1", "@rudderhq/server@latest")).toBe(false);
     expect(isExactRuntimePackageSpec("latest", "@rudderhq/server@latest")).toBe(false);
+    expect(runtimeSupportsDesktopShellAssets("0.3.1", {
+      packageSpec: "@rudderhq/server@0.3.1",
+      postgresPayloadBinDir: undefined,
+    })).toBe(true);
+    expect(runtimeSupportsDesktopShellAssets("0.3.1", {
+      packageSpec: "@rudderhq/server@0.3.1",
+      postgresPayloadBinDir: "/tmp/rudder/postgres-18.4/linux-x64/bin",
+    })).toBe(true);
   });
 
   it("falls back to the full desktop asset when shell is not checksummed", () => {
@@ -1686,25 +1751,209 @@ describe("runtime install helpers", () => {
     }
   });
 
-  it("fails runtime installs that omit the embedded Postgres platform package", async () => {
+  it("stages a complete PostgreSQL payload for layered Desktop shell assets", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "rudder-runtime-postgres-payload-test."));
+    const previousPostgresBinDir = process.env.RUDDER_POSTGRES_BIN_DIR;
+    try {
+      process.env.RUDDER_POSTGRES_BIN_DIR = await writeFakePostgresRuntime(root);
+      const spawnSyncImpl = vi.fn(() => ({ status: 0, stdout: "added runtime", stderr: "" }));
+
+      const result = await ensureRuntimeInstalled({
+        version: "1.2.3",
+        homeDir: root,
+        spawnSyncImpl: spawnSyncImpl as never,
+        postgresVersionProbe: () => "PostgreSQL 18.4",
+        preparePostgresPayload: true,
+      });
+
+      const payloadBinDir = resolveRuntimePostgresPayloadBinDir(result.cacheDir);
+      expect(result.postgresPayloadBinDir).toBe(payloadBinDir);
+      await expect(access(path.join(payloadBinDir, process.platform === "win32" ? "postgres.exe" : "postgres"))).resolves.toBeUndefined();
+      await expect(access(path.join(payloadBinDir, "..", "share", "postgresql", "postgres.bki"))).resolves.toBeUndefined();
+      await expect(access(path.join(payloadBinDir, "..", "share", "postgresql", "postgres.description"))).resolves.toBeUndefined();
+    } finally {
+      if (previousPostgresBinDir === undefined) {
+        delete process.env.RUDDER_POSTGRES_BIN_DIR;
+      } else {
+        process.env.RUDDER_POSTGRES_BIN_DIR = previousPostgresBinDir;
+      }
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs runtime installs that omit the embedded Postgres platform package", async () => {
     const platformPackage = currentEmbeddedPostgresPlatformPackage();
     if (!platformPackage) return;
+    const platformTarball = `${platformPackage.replace("@", "").replace("/", "-")}-18.1.0-beta.16.tgz`;
 
     const root = await mkdtemp(path.join(tmpdir(), "rudder-runtime-platform-install-test."));
     try {
-      const spawnSyncImpl = vi.fn((_command, args: string[]) => {
-        const prefixIndex = args.indexOf("--prefix");
-        const cacheDir = args[prefixIndex + 1];
-        writeRuntimePackageSync(cacheDir, "embedded-postgres", "18.1.0-beta.16");
-        return { status: 0, stdout: "added 1 package", stderr: "" };
+      const cacheDir = resolveRuntimeCacheDir("1.2.3", root);
+      const platformPackageDir = path.join(cacheDir, "node_modules", ...platformPackage.split("/"));
+      const rootLockPath = path.join(cacheDir, "package-lock.json");
+      const nodeModulesLockPath = path.join(cacheDir, "node_modules", ".package-lock.json");
+      let repairPrefix = "";
+      const spawnSyncImpl = vi
+        .fn()
+        .mockImplementationOnce((_command, args: string[]) => {
+          const prefixIndex = args.indexOf("--prefix");
+          const runtimeCacheDir = args[prefixIndex + 1];
+          writeRuntimePackageSync(runtimeCacheDir, "embedded-postgres", "18.1.0-beta.16");
+          writeFileSync(
+            path.join(runtimeCacheDir, "node_modules", "embedded-postgres", "package.json"),
+            JSON.stringify({
+              name: "embedded-postgres",
+              version: "18.1.0-beta.16",
+              optionalDependencies: { [platformPackage]: "^18.1.0-beta.16" },
+            }),
+            "utf8",
+          );
+          writeFileSync(rootLockPath, "{}", "utf8");
+          writeFileSync(nodeModulesLockPath, "{}", "utf8");
+          return { status: 0, stdout: "added runtime", stderr: "" };
+        })
+        .mockImplementationOnce((_command, args: string[]) => {
+          repairPrefix = args[args.indexOf("--pack-destination") + 1];
+          return {
+            status: 0,
+            stdout: `${platformTarball}\n`,
+            stderr: "",
+          };
+        })
+        .mockImplementationOnce((_command, args: string[]) => {
+          const targetDir = args[args.indexOf("-C") + 1];
+          mkdirSync(targetDir, { recursive: true });
+          writeFileSync(
+            path.join(targetDir, "package.json"),
+            JSON.stringify({ name: platformPackage, version: "18.1.0-beta.16" }),
+            "utf8",
+          );
+          return { status: 0, stdout: "extracted platform package", stderr: "" };
+        });
+
+      const result = await ensureRuntimeInstalled({
+        version: "1.2.3",
+        homeDir: root,
+        spawnSyncImpl: spawnSyncImpl as never,
       });
 
-      await expect(
-        ensureRuntimeInstalled({ version: "1.2.3", homeDir: root, spawnSyncImpl: spawnSyncImpl as never }),
-      ).rejects.toMatchObject({
-        name: "RuntimeInstallError",
-        output: expect.stringContaining(`Missing required optional dependency: ${platformPackage}`),
-      } satisfies Partial<RuntimeInstallError>);
+      expect(result.status).toBe("installed");
+      expect(result.output).toContain("added runtime");
+      expect(result.output).toContain("extracted platform package");
+      expect(spawnSyncImpl).toHaveBeenCalledTimes(3);
+      expect(spawnSyncImpl).toHaveBeenNthCalledWith(
+        2,
+        expect.any(String),
+        expect.arrayContaining([
+          "pack",
+          `${platformPackage}@18.1.0-beta.16`,
+          "--registry",
+          NPM_PUBLIC_REGISTRY_URL,
+          "--silent",
+        ]),
+        expect.objectContaining({
+          env: expect.objectContaining({ npm_config_registry: NPM_PUBLIC_REGISTRY_URL }),
+        }),
+      );
+      expect(spawnSyncImpl).toHaveBeenNthCalledWith(
+        3,
+        "tar",
+        [
+          "-xzf",
+          path.join(repairPrefix, platformTarball),
+          "-C",
+          platformPackageDir,
+          "--strip-components",
+          "1",
+        ],
+        expect.any(Object),
+      );
+      await expect(access(rootLockPath)).rejects.toThrow();
+      await expect(access(nodeModulesLockPath)).rejects.toThrow();
+      await expect(access(path.join(platformPackageDir, "package.json"))).resolves.toBeUndefined();
+      await expect(access(repairPrefix)).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs an existing runtime package that is missing only the embedded Postgres platform package", async () => {
+    const platformPackage = currentEmbeddedPostgresPlatformPackage();
+    if (!platformPackage) return;
+    const platformTarball = `${platformPackage.replace("@", "").replace("/", "-")}-18.1.0-beta.16.tgz`;
+
+    const root = await mkdtemp(path.join(tmpdir(), "rudder-runtime-existing-platform-repair-test."));
+    try {
+      const cacheDir = resolveRuntimeCacheDir("1.2.3", root);
+      const serverPackageDir = path.join(cacheDir, "node_modules", "@rudderhq", "server");
+      const embeddedPackageDir = path.join(cacheDir, "node_modules", "embedded-postgres");
+      const platformPackageDir = path.join(cacheDir, "node_modules", ...platformPackage.split("/"));
+      await mkdir(serverPackageDir, { recursive: true });
+      await mkdir(embeddedPackageDir, { recursive: true });
+      await writeFile(path.join(cacheDir, "package.json"), JSON.stringify({ private: true }), "utf8");
+      await writeFile(
+        path.join(serverPackageDir, "package.json"),
+        JSON.stringify({
+          name: "@rudderhq/server",
+          version: "1.2.3",
+          dependencies: { "embedded-postgres": "18.1.0-beta.16" },
+        }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(embeddedPackageDir, "package.json"),
+        JSON.stringify({
+          name: "embedded-postgres",
+          version: "18.1.0-beta.16",
+          optionalDependencies: { [platformPackage]: "^18.1.0-beta.16" },
+        }),
+        "utf8",
+      );
+
+      const spawnSyncImpl = vi
+        .fn()
+        .mockImplementationOnce(() => ({
+          status: 0,
+          stdout: `${platformTarball}\n`,
+          stderr: "",
+        }))
+        .mockImplementationOnce((_command, args: string[]) => {
+          const targetDir = args[args.indexOf("-C") + 1];
+          mkdirSync(targetDir, { recursive: true });
+          writeFileSync(
+            path.join(targetDir, "package.json"),
+            JSON.stringify({ name: platformPackage, version: "18.1.0-beta.16" }),
+            "utf8",
+          );
+          return { status: 0, stdout: "extracted platform package", stderr: "" };
+        });
+
+      const result = await ensureRuntimeInstalled({
+        version: "1.2.3",
+        homeDir: root,
+        spawnSyncImpl: spawnSyncImpl as never,
+      });
+
+      expect(result.status).toBe("installed");
+      expect(result.output).toContain("extracted platform package");
+      expect(spawnSyncImpl).toHaveBeenCalledTimes(2);
+      expect(spawnSyncImpl).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.arrayContaining([
+          "pack",
+          `${platformPackage}@18.1.0-beta.16`,
+          "--registry",
+          NPM_PUBLIC_REGISTRY_URL,
+        ]),
+        expect.objectContaining({
+          env: expect.objectContaining({ npm_config_registry: NPM_PUBLIC_REGISTRY_URL }),
+        }),
+      );
+      await expect(access(path.join(platformPackageDir, "package.json"))).resolves.toBeUndefined();
+      await expect(readRuntimeInstallMetadata(cacheDir)).resolves.toMatchObject({
+        packageName: "@rudderhq/server",
+        packageVersion: "1.2.3",
+      });
     } finally {
       await rm(root, { recursive: true, force: true });
     }

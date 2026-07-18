@@ -1,13 +1,6 @@
 ---
 name: rudder-data-path-diagnostician-maintainer
-description: >
-  Diagnose Rudder pages or product surfaces that show missing, stale, sparse,
-  or wrong data. Use when the user asks why a dev/prod/local Rudder screen has
-  no Calendar events, no runs, no issues, wrong counts, empty dashboard data,
-  broken chat output, or asks "这个数据从哪来", "为什么这里没数据", "prod z studio
-  下的数据怎么没了", "是不是 UI/API/DB 的问题". Trace the evidence chain from UI
-  query to API route, service aggregation, database rows, derived sources, org
-  scoping, and runtime instance before proposing fixes or seed changes.
+description: "Use when Rudder pages or product surfaces show missing, stale, sparse, empty, slow, or wrong data, including Calendar, runs, issues, dashboard counts, chat output, prod/local org data, API/UI/DB mismatches, or “这个数据从哪来”."
 ---
 
 # Rudder Data Path Diagnostician Maintainer
