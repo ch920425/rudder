@@ -85,7 +85,6 @@ Examples:
 
 - local markdown + vector index
 - mem0 adapter
-- supermemory adapter
 - MemOS adapter
 
 ### Memory binding

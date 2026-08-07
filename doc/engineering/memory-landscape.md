@@ -22,7 +22,6 @@ The question is not "which memory project wins?" The question is "what is the sm
 ### Hosted memory APIs
 
 - `mem0`
-- `supermemory`
 - `Memori`
 
 These optimize for a simple application integration story: send conversation/content plus an identity, then query for relevant memory or user context later.
@@ -50,7 +49,6 @@ These emphasize local persistence, inspectability, and low operational overhead.
 | [nuggets](https://github.com/NeoVertex1/nuggets) | local memory engine + messaging gateway | topic-scoped HRR memory with `remember`, `recall`, `forget`, fact promotion into `MEMORY.md` | good example of lightweight local memory and automatic promotion | very specific architecture; not a general multi-tenant service |
 | [mem0](https://github.com/mem0ai/mem0) | hosted + OSS SDK | `add`, `search`, `getAll`, `get`, `update`, `delete`, `deleteAll`; entity partitioning via `user_id`, `agent_id`, `run_id`, `app_id` | closest to a clean provider API with identities and metadata filters | provider owns extraction heavily; Rudder should not assume every backend behaves like mem0 |
 | [MemOS](https://github.com/MemTensor/MemOS) | memory OS / framework | unified add-retrieve-edit-delete, memory cubes, multimodal memory, tool memory, async scheduler, feedback/correction | strong source for optional capabilities beyond plain search | much broader than the minimal contract Rudder should standardize first |
-| [supermemory](https://github.com/supermemoryai/supermemory) | hosted memory + context API | `add`, `profile`, `search.memories`, `search.documents`, document upload, settings; automatic profile building and forgetting | strong example of "context bundle" rather than raw search results | heavily productized around its own ontology and hosted flow |
 | [memU](https://github.com/NevaMind-AI/memU) | proactive agent memory framework | file-system metaphor, proactive loop, intent prediction, always-on companion model | good source for when memory should trigger agent behavior, not just retrieval | proactive assistant framing is broader than Rudder's task-centric control plane |
 | [Memori](https://github.com/MemoriLabs/Memori) | hosted memory fabric + SDK wrappers | registers against LLM SDKs, attribution via `entity_id` + `process_id`, sessions, cloud + BYODB | strong example of automatic capture around model clients | wrapper-centric design does not map 1:1 to Rudder's run / issue / comment lifecycle |
 | [EverMemOS](https://github.com/EverMind-AI/EverMemOS) | conversational long-term memory system | MemCell extraction, structured narratives, user profiles, hybrid retrieval / reranking | useful model for provenance-rich structured memories and evolving profiles | focused on conversational memory rather than generalized control-plane events |
@@ -76,7 +74,7 @@ These differences are exactly why Rudder needs a layered contract instead of a s
 
 ### 1. Who owns extraction?
 
-- `mem0`, `supermemory`, and `Memori` expect the provider to infer memories from conversations.
+- `mem0` and `Memori` expect the provider to infer memories from conversations.
 - `memsearch` expects the host to decide what markdown to write, then indexes it.
 - `MemOS`, `memU`, `EverMemOS`, and `OpenViking` sit somewhere in between and often expose richer memory construction pipelines.
 
@@ -96,7 +94,6 @@ Rudder should not require a single storage shape. It should require normalized r
 ### 3. Is memory just search, or also profile and planning state?
 
 - `mem0` and `memsearch` center search and CRUD.
-- `supermemory` adds user profiles as a first-class output.
 - `MemOS`, `memU`, `EverMemOS`, and `OpenViking` expand into tool traces, task memory, resources, and skills.
 
 Rudder should make plain search the minimum contract and richer outputs optional capabilities.
@@ -166,7 +163,7 @@ Optional capabilities can cover:
 That is enough to support:
 
 - a local markdown-first baseline similar to `memsearch`
-- hosted services similar to `mem0`, `supermemory`, or `Memori`
+- hosted services similar to `mem0` or `Memori`
 - richer agent-memory systems like `MemOS` or `OpenViking`
 
 without forcing Rudder itself to become a monolithic memory engine.
